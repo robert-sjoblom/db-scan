@@ -1,8 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio_postgres::Client;
 use tracing::instrument;
 
@@ -114,11 +113,11 @@ static HEALTH_CHECK_REPLICA_QUERY: &str = "SELECT jsonb_build_object(
     )
 )::text;";
 
-#[instrument(skip(client, tx), level = "debug", fields(node_name = %node.name, node_id = node.id))]
-pub(super) async fn check(client: Client, node: Arc<Node>, tx: UnboundedSender<AnalyzedNode>) {
+#[instrument(skip(client), level = "debug", fields(node_name = %node.name, node_id = node.id))]
+pub(super) async fn check(client: &Client, node: &Node) -> AnalyzedNode {
     tracing::info!("starting replica health check");
 
-    let analyzed = match execute_replica_health_check(&client).await {
+    let analyzed = match execute_replica_health_check(client).await {
         Ok(data) => {
             log_health_check_completed(&data);
 
@@ -136,30 +135,15 @@ pub(super) async fn check(client: Client, node: Arc<Node>, tx: UnboundedSender<A
             }
         }
         Err(err) => {
-            let kind = errors::extract_kind(&err);
             tracing::error!(error = ?err, "replica health check failed");
 
-            AnalyzedNode {
-                id: node.id,
-                cluster_id: node.cluster_id,
-                node_name: node.name.clone(),
-                pg_version: node.pg_version.clone(),
-                ip_address: node.ip_address,
-                role: Role::UnknownReplica,
-                errors: vec![kind],
-                disk_check: None,
-            }
+            AnalyzedNode::failed(node, Role::UnknownReplica, errors::extract_kind(&err))
         }
     };
 
     tracing::trace!(result = ?analyzed, "Replica health check raw result");
 
-    match tx.send(analyzed) {
-        Ok(()) => tracing::trace!(node_name = %node.name, "health checked replica node"),
-        Err(e) => {
-            tracing::error!(node_name = %node.name, error = %e, "failed to send health checked replica node");
-        }
-    }
+    analyzed
 }
 
 /// ADR-002 §5 relies on this event: the raw payload is logged at debug level only, so

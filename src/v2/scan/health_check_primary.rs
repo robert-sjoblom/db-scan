@@ -1,8 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio_postgres::Client;
 use tracing::instrument;
 
@@ -228,11 +227,11 @@ SELECT jsonb_build_object(
     )
 )::text;";
 
-#[instrument(skip(client, tx), level = "debug", fields(node_name = %node.name))]
-pub(super) async fn check(client: Client, node: Arc<Node>, tx: UnboundedSender<AnalyzedNode>) {
+#[instrument(skip(client), level = "debug", fields(node_name = %node.name))]
+pub(super) async fn check(client: &Client, node: &Node) -> AnalyzedNode {
     tracing::info!("starting primary health check");
 
-    let analyzed = match execute_primary_health_check(&client).await {
+    let analyzed = match execute_primary_health_check(client).await {
         Ok(data) => {
             tracing::info!(
                 timeline_id = data.timeline_id,
@@ -256,30 +255,15 @@ pub(super) async fn check(client: Client, node: Arc<Node>, tx: UnboundedSender<A
             }
         }
         Err(err) => {
-            let kind = errors::extract_kind(&err);
             tracing::error!(error = ?err, "primary health check failed");
 
-            AnalyzedNode {
-                id: node.id,
-                cluster_id: node.cluster_id,
-                node_name: node.name.clone(),
-                pg_version: node.pg_version.clone(),
-                ip_address: node.ip_address,
-                role: Role::UnknownPrimary,
-                errors: vec![kind],
-                disk_check: None,
-            }
+            AnalyzedNode::failed(node, Role::UnknownPrimary, errors::extract_kind(&err))
         }
     };
 
     tracing::trace!(result = ?analyzed, "Primary health check raw result");
 
-    match tx.send(analyzed) {
-        Ok(()) => tracing::trace!(node_name = %node.name, "health checked primary node"),
-        Err(e) => {
-            tracing::error!(node_name = %node.name, error = %e, "failed to send health checked primary node");
-        }
-    }
+    analyzed
 }
 
 #[instrument(skip(client), level = "trace")]
