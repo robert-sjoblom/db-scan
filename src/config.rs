@@ -314,8 +314,8 @@ fn load_file(explicit: Option<&PathBuf>, no_config: bool) -> anyhow::Result<File
 fn parse_file(
     yaml: &str,
     mut on_unknown: impl FnMut(String),
-) -> Result<FileConfig, serde_yaml::Error> {
-    let de = serde_yaml::Deserializer::from_str(yaml);
+) -> Result<FileConfig, serde_norway::Error> {
+    let de = serde_norway::Deserializer::from_str(yaml);
     serde_ignored::deserialize(de, |path| on_unknown(key_path(&path)))
 }
 
