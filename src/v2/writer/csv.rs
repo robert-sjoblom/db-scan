@@ -61,7 +61,7 @@ impl CsvWriter {
             view.name,
             view.primary_content(RenderMode::Plain),
             view.replicas_content(RenderMode::Plain),
-            view.lag_bytes.map(|l| l.to_string()).unwrap_or_default(),
+            view.lag_bytes.map_or_default(|l| l.to_string()),
             view.reason.short,
             view.reason.details_json.replace('"', "\"\"")
         ) {
