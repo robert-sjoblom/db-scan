@@ -8,6 +8,10 @@ use crate::{pipeline::PipelineContext, v2::scan::AnalyzedNode};
 /// Listens for incoming Nodes, groups them by `cluster_id`, and sends complete Clusters
 /// to the provided cluster channel. A Cluster is considered complete when it has 3 Nodes.
 ///
+/// A second record for a node already in its cluster's pending group never counts towards
+/// the 3. The record whose role is more informative (see [`Role::informativeness`]) is kept;
+/// on a tie the first one stays.
+///
 /// If the channel closes, the function will exit gracefully after logging any incomplete clusters.
 pub async fn cluster_builder(
     _: Arc<PipelineContext>,
@@ -25,10 +29,29 @@ pub async fn cluster_builder(
         tracing::trace!(clusters_count = nodes.len(), "current clusters in progress");
 
         let cluster_id = node.cluster_id;
-        nodes.entry(cluster_id).or_default().push(node);
+        let pending = nodes.entry(cluster_id).or_default();
+        // A repeated node would complete the group early and strand a real member.
+        if let Some(first) = pending.iter_mut().find(|seen| seen.id == node.id) {
+            let second_wins = node.role.informativeness() > first.role.informativeness();
+            tracing::error!(
+                node_id = node.id,
+                cluster_id,
+                first_node_name = %first.node_name,
+                second_node_name = %node.node_name,
+                first_role = first.role.variant_name(),
+                second_role = node.role.variant_name(),
+                kept = if second_wins { "second" } else { "first" },
+                "received a second record for a node already in the pending cluster"
+            );
+            if second_wins {
+                *first = node;
+            }
+            continue;
+        }
+        pending.push(node);
 
         // If we have received all nodes for a cluster, send the cluster to the cluster channel
-        if nodes[&cluster_id].len() == 3 {
+        if pending.len() == 3 {
             let cluster_nodes = nodes.remove(&cluster_id).unwrap();
             let env = cluster_nodes[0].env();
             let name = cluster_nodes[0].cluster_name();
@@ -87,5 +110,128 @@ impl Cluster {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use crate::{
+        timings::Event,
+        v2::{
+            scan::Role,
+            tests_common::{NodeBuilder, PrimaryHealthBuilder, ReplicaHealthBuilder},
+            writer::WriterOptions,
+        },
+    };
+
+    use super::*;
+
+    fn node(id: u32, name: &str, role: Role) -> AnalyzedNode {
+        NodeBuilder::new(name).with_id(id).build_with_role(role)
+    }
+
+    async fn build_clusters(records: Vec<AnalyzedNode>) -> Vec<Cluster> {
+        let (timings_tx, _timings_rx) = unbounded_channel::<Event>();
+        let ctx = Arc::new(PipelineContext::new(
+            timings_tx,
+            Arc::new(WriterOptions::default()),
+            None,
+        ));
+        let (node_tx, node_rx) = unbounded_channel();
+        let (cluster_tx, mut cluster_rx) = unbounded_channel();
+
+        for record in records {
+            node_tx.send(record).unwrap();
+        }
+        drop(node_tx);
+        cluster_builder(ctx, node_rx, cluster_tx).await;
+
+        let mut clusters = Vec::new();
+        while let Some(cluster) = cluster_rx.recv().await {
+            clusters.push(cluster);
+        }
+        clusters
+    }
+
+    fn primary() -> Role {
+        Role::Primary {
+            health: Box::new(PrimaryHealthBuilder::new().build()),
+        }
+    }
+
+    fn replica() -> Role {
+        Role::Replica {
+            health: Box::new(ReplicaHealthBuilder::new().build()),
+        }
+    }
+
+    /// Sends two records for db001 followed by db002 and db003, and returns the
+    /// role the single emitted cluster holds for db001.
+    async fn role_kept_for_duplicated_node(first: Role, second: Role) -> Role {
+        let clusters = build_clusters(vec![
+            node(1, "dev-pg-app001-db001", first),
+            node(1, "dev-pg-app001-db001", second),
+            node(2, "dev-pg-app001-db002", Role::Unknown),
+            node(3, "dev-pg-app001-db003", Role::Unknown),
+        ])
+        .await;
+
+        assert_eq!(clusters.len(), 1, "expected exactly one cluster");
+        let ids: Vec<u32> = clusters[0].nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        clusters[0].nodes[0].role.clone()
+    }
+
+    #[tokio::test]
+    async fn duplicate_with_known_role_replaces_earlier_unknown() {
+        let kept = role_kept_for_duplicated_node(Role::Unknown, Role::UnknownPrimary).await;
+
+        assert_eq!(kept, Role::UnknownPrimary);
+    }
+
+    #[tokio::test]
+    async fn duplicate_with_unknown_role_does_not_replace_known_role() {
+        let kept = role_kept_for_duplicated_node(Role::UnknownPrimary, Role::Unknown).await;
+
+        assert_eq!(kept, Role::UnknownPrimary);
+    }
+
+    #[tokio::test]
+    async fn duplicate_with_health_data_replaces_role_without_health() {
+        let replica = replica();
+
+        let kept = role_kept_for_duplicated_node(Role::UnknownReplica, replica.clone()).await;
+
+        assert_eq!(kept, replica);
+    }
+
+    #[tokio::test]
+    async fn duplicate_of_equal_informativeness_keeps_first() {
+        let primary = primary();
+
+        let kept = role_kept_for_duplicated_node(primary.clone(), replica()).await;
+
+        assert_eq!(kept, primary);
+    }
+
+    #[tokio::test]
+    async fn duplicate_after_cluster_was_emitted_does_not_emit_second_cluster() {
+        let first = node(1, "dev-pg-app001-db001", Role::Unknown);
+        let second = node(2, "dev-pg-app001-db002", Role::Unknown);
+        let third = node(3, "dev-pg-app001-db003", Role::Unknown);
+
+        let clusters = build_clusters(vec![
+            first.clone(),
+            second.clone(),
+            third.clone(),
+            first.clone(),
+        ])
+        .await;
+
+        assert_eq!(clusters.len(), 1, "expected exactly one cluster");
+        assert_eq!(clusters[0].nodes, vec![first, second, third]);
     }
 }

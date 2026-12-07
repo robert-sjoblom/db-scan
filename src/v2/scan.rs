@@ -1,12 +1,15 @@
 use std::{net::Ipv4Addr, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{
-    Semaphore,
-    mpsc::{UnboundedReceiver, UnboundedSender},
+use tokio::{
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedReceiver, UnboundedSender},
+    },
+    task::JoinHandle,
 };
 use tokio_postgres::Client;
-use tracing::instrument;
+use tracing::{Instrument as _, instrument};
 
 use anyhow::Context as _;
 
@@ -47,10 +50,6 @@ pub async fn scan_nodes(
     futures::future::join_all(handles).await;
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "refactoring just for line count is bad practice"
-)]
 #[instrument(skip(tx), level = "debug", fields(node_name = %node.name, node_id = node.id))]
 async fn scan(node: Node, tx: UnboundedSender<AnalyzedNode>) {
     let node = Arc::from(node);
@@ -58,7 +57,7 @@ async fn scan(node: Node, tx: UnboundedSender<AnalyzedNode>) {
     tracing::info!("starting node scan");
 
     // Start disk check in parallel if enabled — runs concurrently with PG health check
-    let mut disk_check_handle = if config.check_disks && config.ssh_user.is_some() {
+    let disk_check_handle = if config.check_disks && config.ssh_user.is_some() {
         let n = Arc::clone(&node);
         let user = config.ssh_user.clone().unwrap();
         Some(tokio::spawn(async move {
@@ -68,6 +67,33 @@ async fn scan(node: Node, tx: UnboundedSender<AnalyzedNode>) {
         None
     };
 
+    // The task boundary turns a panic anywhere in the query path into a `JoinError`,
+    // so the node is still reported and its cluster can complete.
+    let examination = tokio::spawn(examine(Arc::clone(&node)).in_current_span());
+
+    report(&node, examination, disk_check_handle, &tx).await;
+}
+
+/// Sends the one record a node gets, whatever became of its examination.
+async fn report(
+    node: &Node,
+    examination: JoinHandle<AnalyzedNode>,
+    disk_check: Option<JoinHandle<DiskCheckOutcome>>,
+    tx: &UnboundedSender<AnalyzedNode>,
+) {
+    let mut analyzed = examination.await.unwrap_or_else(|err| {
+        tracing::error!(node_name = %node.name, error = %err, "node examination ended without a result");
+        AnalyzedNode::failed(node, Role::Unknown, DbErrorKind::Other)
+    });
+    analyzed.disk_check = collect_disk_check(disk_check).await;
+    if tx.send(analyzed).is_err() {
+        tracing::error!(node_name = %node.name, "failed to send analyzed node");
+    }
+}
+
+/// Connects to the node and runs the role-specific health check. Every outcome,
+/// failures included, is the returned record; `disk_check` is left for the caller.
+async fn examine(node: Arc<Node>) -> AnalyzedNode {
     // Retry connection up to 3 times (initial attempt + 2 retries)
     let mut last_error = None;
     let (client, conn) = 'retry: {
@@ -110,107 +136,40 @@ async fn scan(node: Node, tx: UnboundedSender<AnalyzedNode>) {
 
         // If we get here, all retries failed
         let err = last_error.unwrap();
-        let kind = errors::extract_kind(&err);
-        let disk_check = collect_disk_check(disk_check_handle.take()).await;
-        if let Ok(()) = tx.send(AnalyzedNode {
-            id: node.id,
-            cluster_id: node.cluster_id,
-            node_name: node.name.clone(),
-            pg_version: node.pg_version.clone(),
-            ip_address: node.ip_address,
-            role: Role::Unknown,
-            errors: vec![kind],
-            disk_check,
-        }) {
-            tracing::trace!(node_name = %node.name, "sent analyzed node after connection failure");
-        } else {
-            tracing::error!(node_name = %node.name, "failed to send analyzed node");
-        }
-        return;
+        return AnalyzedNode::failed(&node, Role::Unknown, errors::extract_kind(&err));
     };
 
-    let conn_tx = tx.clone();
+    // The driver only logs. When it ends, tokio-postgres fails the in-flight query
+    // and every later one with a closed error, so the query path below reports the node.
     let conn_node = Arc::clone(&node);
     tokio::spawn(async move {
         if let Err(e) = conn.await {
-            let kind = errors::classify_postgres(&e);
             tracing::error!(
                 node_name = %conn_node.name,
                 error = ?e,
-                kind = ?kind,
+                kind = ?errors::classify_postgres(&e),
                 "postgres connection closed with error",
             );
-            match conn_tx.send(AnalyzedNode {
-                id: conn_node.id,
-                cluster_id: conn_node.cluster_id,
-                node_name: conn_node.name.clone(),
-                pg_version: conn_node.pg_version.clone(),
-                ip_address: conn_node.ip_address,
-                role: Role::Unknown,
-                errors: vec![kind],
-                disk_check: None,
-            }) {
-                Ok(()) => {
-                    tracing::trace!(node_name = %conn_node.name, "sent analyzed node after connection error");
-                }
-                Err(e) => {
-                    tracing::error!(node_name = %conn_node.name, error = %e, "failed to send analyzed node");
-                }
-            }
         }
     });
 
     let primary = match is_primary(&client).await {
         Ok(r) => r,
         Err(err) => {
-            let kind = errors::extract_kind(&err);
             tracing::error!(node_name = %node.name, error = ?err, "is_primary check failed");
-            let node_r = Arc::clone(&node);
-            let disk_check = collect_disk_check(disk_check_handle.take()).await;
-            return match tx.send(AnalyzedNode {
-                id: node.id,
-                cluster_id: node.cluster_id,
-                node_name: node.name.clone(),
-                pg_version: node.pg_version.clone(),
-                ip_address: node.ip_address,
-                role: Role::Unknown,
-                errors: vec![kind],
-                disk_check,
-            }) {
-                Ok(()) => {
-                    tracing::trace!(node_name = %node_r.name, "sent node with unknown role");
-                }
-                Err(e) => {
-                    tracing::error!(node_name = %node_r.name, error = %e, "failed to send node with unknown role");
-                }
-            };
+            return AnalyzedNode::failed(&node, Role::Unknown, errors::extract_kind(&err));
         }
     };
 
-    // Use an intermediate channel so we can patch the disk_check result in before forwarding
-    let (hc_tx, mut hc_rx) = tokio::sync::mpsc::unbounded_channel::<AnalyzedNode>();
-    let node_name = node.name.clone();
-
     if primary {
-        tracing::trace!(node_name = %node_name, role = "primary", "spawning health check task");
-        tokio::spawn(async move { health_check_primary::check(client, node, hc_tx).await });
+        health_check_primary::check(&client, &node).await
     } else {
-        tracing::trace!(node_name = %node_name, role = "replica", "spawning health check task");
-        tokio::spawn(async move { health_check_replica::check(client, node, hc_tx).await });
-    }
-
-    // Await disk check concurrently with health check, then forward result
-    let disk_check = collect_disk_check(disk_check_handle.take()).await;
-    if let Some(mut analyzed_node) = hc_rx.recv().await {
-        analyzed_node.disk_check = disk_check;
-        if tx.send(analyzed_node).is_err() {
-            tracing::error!(node_name = %node_name, "failed to send analyzed node");
-        }
+        health_check_replica::check(&client, &node).await
     }
 }
 
 async fn collect_disk_check(
-    handle: Option<tokio::task::JoinHandle<DiskCheckOutcome>>,
+    handle: Option<JoinHandle<DiskCheckOutcome>>,
 ) -> Option<DiskCheckOutcome> {
     match handle {
         None => None,
@@ -247,6 +206,19 @@ pub struct AnalyzedNode {
 }
 
 impl AnalyzedNode {
+    pub(super) fn failed(node: &Node, role: Role, kind: DbErrorKind) -> Self {
+        Self {
+            id: node.id,
+            cluster_id: node.cluster_id,
+            node_name: node.name.clone(),
+            pg_version: node.pg_version.clone(),
+            ip_address: node.ip_address,
+            role,
+            errors: vec![kind],
+            disk_check: None,
+        }
+    }
+
     pub fn env(&self) -> String {
         self.node_name.split('-').next().unwrap().to_owned()
     }
@@ -330,6 +302,26 @@ pub enum Role {
 }
 
 impl Role {
+    /// How much a record with this role says about its node: health data ranks
+    /// above a known role without health, which ranks above no role at all.
+    pub fn informativeness(&self) -> u8 {
+        match self {
+            Role::Unknown => 0,
+            Role::UnknownPrimary | Role::UnknownReplica => 1,
+            Role::Primary { .. } | Role::Replica { .. } => 2,
+        }
+    }
+
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Role::Unknown => "Unknown",
+            Role::UnknownPrimary => "UnknownPrimary",
+            Role::UnknownReplica => "UnknownReplica",
+            Role::Primary { .. } => "Primary",
+            Role::Replica { .. } => "Replica",
+        }
+    }
+
     pub fn is_primary(&self) -> bool {
         matches!(self, Role::Primary { .. })
     }
@@ -346,5 +338,111 @@ impl Role {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    fn db001() -> Node {
+        Node {
+            id: 1,
+            cluster_id: 33,
+            name: "dev-pg-app001-db001".to_owned(),
+            pg_version: "15.14".to_owned(),
+            ip_address: Ipv4Addr::new(10, 81, 12, 151),
+        }
+    }
+
+    fn disk_check_outcome() -> DiskCheckOutcome {
+        DiskCheckOutcome::Failed {
+            reason: "SSH connection failed".to_owned(),
+        }
+    }
+
+    async fn reported_records(examination: JoinHandle<AnalyzedNode>) -> Vec<AnalyzedNode> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let disk_check = tokio::spawn(async { disk_check_outcome() });
+
+        report(&db001(), examination, Some(disk_check), &tx).await;
+        drop(tx);
+
+        let mut records = Vec::new();
+        while let Some(record) = rx.recv().await {
+            records.push(record);
+        }
+        records
+    }
+
+    #[tokio::test]
+    async fn panicked_examination_is_reported_once_as_unknown_node() {
+        let examination = tokio::spawn(async { panic!("examination panicked") });
+
+        let records = reported_records(examination).await;
+
+        assert_eq!(
+            records,
+            vec![AnalyzedNode {
+                id: 1,
+                cluster_id: 33,
+                node_name: "dev-pg-app001-db001".to_owned(),
+                pg_version: "15.14".to_owned(),
+                ip_address: Ipv4Addr::new(10, 81, 12, 151),
+                role: Role::Unknown,
+                errors: vec![DbErrorKind::Other],
+                disk_check: Some(disk_check_outcome()),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn examination_result_is_reported_once_with_disk_check_attached() {
+        let examined = AnalyzedNode::failed(
+            &db001(),
+            Role::UnknownReplica,
+            DbErrorKind::ConnectionRefused,
+        );
+        let returned = examined.clone();
+
+        let records = reported_records(tokio::spawn(async { returned })).await;
+
+        assert_eq!(
+            records,
+            vec![AnalyzedNode {
+                disk_check: Some(disk_check_outcome()),
+                ..examined
+            }]
+        );
+    }
+
+    #[test]
+    fn informativeness_ranks_health_above_known_role_above_unknown() {
+        use crate::v2::tests_common::{PrimaryHealthBuilder, ReplicaHealthBuilder};
+
+        let primary = Role::Primary {
+            health: Box::new(PrimaryHealthBuilder::new().build()),
+        };
+        let replica = Role::Replica {
+            health: Box::new(ReplicaHealthBuilder::new().build()),
+        };
+
+        assert!(
+            Role::Unknown.informativeness() < Role::UnknownPrimary.informativeness(),
+            "a known role outranks no role"
+        );
+        assert!(
+            Role::UnknownPrimary.informativeness() < primary.informativeness(),
+            "health data outranks a bare role"
+        );
+        assert_eq!(
+            Role::UnknownPrimary.informativeness(),
+            Role::UnknownReplica.informativeness()
+        );
+        assert_eq!(primary.informativeness(), replica.informativeness());
     }
 }
