@@ -56,7 +56,7 @@ enum ClusterVerdict {
     WritesUnprotected,
     NoPrimary,
     NoNodesReachable,
-    UnexpectedTopology { replica_count: usize },
+    UnexpectedTopology { node_count: usize },
 }
 
 struct Verdict {

@@ -270,7 +270,7 @@ Notes on the format:
 
 ### Unknown ❓
 - **NoNodesReachable**: Cannot connect to any nodes
-- **UnexpectedTopology**: Cluster has unexpected node count
+- **UnexpectedTopology**: The cluster does not have exactly 3 nodes (for example `UnexpectedTopology: 2 nodes, expected 3`). SplitBrain, NoNodesReachable, NoPrimary and PrimaryHealthCheckFailed take precedence when they apply; the remaining single-primary checks are skipped. In such a cluster NoPrimary, PrimaryHealthCheckFailed and NoNodesReachable carry the count (`NoPrimary (2 nodes, expected 3)`), and a split brain is left unresolved (`REFUSE/SplitBrain: 4 nodes, expected 3; cannot resolve`)
 - **PrimaryHealthCheckFailed**: The only primary accepted the connection and then failed its health check
 
 ## Architecture
@@ -278,7 +278,7 @@ Notes on the format:
 ### Components
 
 1. **Scanner** (`v2/scan/`): Connects to PostgreSQL nodes and executes health checks
-2. **Cluster Builder** (`v2/cluster.rs`): Groups nodes into clusters
+2. **Cluster Builder** (`v2/cluster.rs`): Groups nodes into clusters by cluster id and emits every cluster, whatever its node count, once all nodes are scanned
 3. **Analyzer** (`v2/analyze/`): Evaluates cluster health and detects issues
 4. **Writer** (`v2/writer/`): Formats and outputs results (terminal, CSV)
 
