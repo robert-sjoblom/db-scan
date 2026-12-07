@@ -130,6 +130,8 @@ display:
 
 scan:
   max_concurrency: 256
+  # Seconds (1-3600) one node gets for connect, role check and health check before it is reported as timed out.
+  node_timeout_secs: 30
 
 # Optional: upload each run's pipeline state to an internal postgres for
 # building an analyzer test corpus. Off by default. See "Remote Capture" below.

@@ -38,6 +38,7 @@ pub(crate) struct DbScanConfig {
     pub(crate) ssh_user: Option<String>,
     pub(crate) check_disks: bool,
     pub(crate) max_concurrency: usize,
+    pub(crate) node_timeout: Duration,
     pub(crate) database_portal_url: String,
     pub(crate) capture: Option<CaptureFile>,
 }
@@ -269,6 +270,11 @@ struct DisplayFile {
 #[derive(Deserialize, Default, Debug)]
 struct ScanFile {
     max_concurrency: Option<usize>,
+    node_timeout_secs: Option<u64>,
+}
+
+fn node_timeout(secs: Option<u64>) -> Duration {
+    Duration::from_secs(secs.unwrap_or(30).clamp(1, 3600))
 }
 
 fn parse_cluster_regex(s: &str) -> Result<Regex, regex_lite::Error> {
@@ -377,6 +383,7 @@ pub(crate) fn load() -> anyhow::Result<DbScanConfig> {
         .or(file.scan.max_concurrency)
         .unwrap_or(256)
         .max(1);
+    let node_timeout = node_timeout(file.scan.node_timeout_secs);
     let database_portal_url = file
         .database_portal
         .url
@@ -405,6 +412,7 @@ pub(crate) fn load() -> anyhow::Result<DbScanConfig> {
         ssh_user,
         check_disks: cli.check_disks,
         max_concurrency,
+        node_timeout,
         database_portal_url,
         capture,
     };
@@ -447,16 +455,29 @@ mod tests {
 defaults: {user: d, password: p}
 ssh: {user: s}
 display: {log_level: info, no_color: true}
-scan: {max_concurrency: 4}
+scan: {max_concurrency: 4, node_timeout_secs: 45}
 database_portal: {url: http://x}
 ",
         );
 
         assert!(unknown.is_empty(), "reported {unknown:?}");
+        assert_eq!(file.scan.node_timeout_secs, Some(45));
         assert_eq!(file.postgres.user.as_deref(), Some("u"));
         assert_eq!(file.postgres.cert_clusters, ["dev-pg-app002"]);
         assert_eq!(file.display.no_color, Some(true));
         assert_eq!(file.database_portal.url.as_deref(), Some("http://x"));
+    }
+
+    #[rstest::rstest]
+    #[case::unset(None, 30)]
+    #[case::explicit(Some(45), 45)]
+    #[case::zero_clamps_to_one(Some(0), 1)]
+    #[case::huge_clamps_to_one_hour(Some(u64::MAX), 3600)]
+    fn node_timeout_defaults_to_thirty_seconds_and_stays_within_one_second_to_one_hour(
+        #[case] secs: Option<u64>,
+        #[case] expected_secs: u64,
+    ) {
+        assert_eq!(node_timeout(secs), Duration::from_secs(expected_secs));
     }
 
     #[test]
@@ -587,6 +608,7 @@ database_portal: {url: http://x}
             ssh_user: None,
             check_disks: false,
             max_concurrency: 1,
+            node_timeout: Duration::from_secs(30),
             database_portal_url: "http://x".into(),
             capture: Some(capture),
         }

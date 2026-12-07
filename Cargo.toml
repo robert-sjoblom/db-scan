@@ -268,3 +268,4 @@ rstest = "0.28"
 rvcr = { git = "https://github.com/robert-sjoblom/rvcr", rev = "74e1a3852d147d486a8180aa325f910ab2adfefb" }
 strum = { version = "0.28.0", features = ["derive"] }
 tempfile = "3"
+tokio = { version = "1.47.1", features = ["test-util"] }

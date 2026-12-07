@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -6,6 +8,9 @@ use crate::{config::get_config, errors, v2::node::Node};
 
 const ONE_DAY_IN_SECONDS: u64 = 86_400;
 const CACHE_PATH: &str = "/tmp/nodes_response.json";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Covers the whole exchange, response body included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct NodesResponse {
@@ -51,7 +56,11 @@ pub(crate) async fn nodes() -> anyhow::Result<Vec<Node>> {
 
     let url = &get_config().database_portal_url;
     tracing::info!(source = "api", url = %url, "fetching nodes from API");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("attempting: build database portal HTTP client")?;
     let response = client
         .get(url)
         .send()

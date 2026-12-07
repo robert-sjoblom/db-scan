@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
 
@@ -9,6 +10,10 @@ const REPO_NAME: &str = "db-scan";
 const BIN_NAME: &str = "db-scan";
 
 const WORLD_RUNNABLE: u32 = 0o555;
+
+/// The caller stops waiting after a short cap, but the blocking thread keeps
+/// the process alive until the request itself returns.
+const NAG_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Download and install the latest GitHub release, replacing the running binary.
 pub(crate) fn update() -> anyhow::Result<()> {
@@ -81,6 +86,7 @@ pub(crate) fn nag_if_outdated() {
         .repo_name(REPO_NAME)
         .bin_name(BIN_NAME)
         .current_version(current)
+        .timeout(NAG_REQUEST_TIMEOUT)
         .build()
         .and_then(|u| u.get_latest_release());
 
