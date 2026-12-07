@@ -15,9 +15,12 @@ use crate::{
                 check_sync_commit, check_unreachable, check_writes_blocked,
                 check_writes_unprotected,
             },
-            split_brain::{resolve_split_brain, resolve_without_primary_health},
+            split_brain::{
+                resolve_split_brain, resolve_with_unexpected_node_count,
+                resolve_without_primary_health,
+            },
         },
-        cluster::Cluster,
+        cluster::{Cluster, EXPECTED_NODE_COUNT},
         scan::{AnalyzedNode, Role},
     },
 };
@@ -96,7 +99,7 @@ pub enum ClusterHealth {
     /// ❓ The state of the cluster cannot be determined.
     ///
     /// - The monitoring tool cannot connect to any nodes.
-    /// - Unexpected cluster topology.
+    /// - The cluster does not have exactly three nodes.
     /// - The only primary answered but its health check failed.
     Unknown {
         cluster: AnalyzedCluster,
@@ -128,7 +131,7 @@ pub enum Reason {
     // Unknown reasons
     /// Cannot connect to any nodes in the cluster.
     NoNodesReachable,
-    /// Cluster has unexpected topology (e.g., more than 3 nodes).
+    /// The cluster does not have exactly [`EXPECTED_NODE_COUNT`] nodes.
     UnexpectedTopology,
     /// The only node reporting `pg_is_in_recovery()` = false failed its health
     /// check, so nothing is known about the primary beyond its existence.
@@ -276,8 +279,10 @@ pub enum ClusterVerdict {
     WritesUnprotected,
     NoPrimary,
     NoNodesReachable,
+    /// The cluster does not have exactly [`EXPECTED_NODE_COUNT`] nodes, so the
+    /// single-primary checks, which assume one primary and two replicas, are skipped.
     UnexpectedTopology {
-        replica_count: usize,
+        node_count: usize,
     },
     /// Exactly one node reports itself as primary and its health check failed
     /// `(Role::UnknownPrimary)`.
@@ -323,6 +328,7 @@ pub(crate) fn analyze_cluster(cluster: Cluster) -> ClusterHealth {
 fn analyze(cluster: Cluster) -> AnalyzedCluster {
     let mut verdict = Verdict::default();
 
+    let node_count = cluster.nodes().len();
     let primaries: Vec<_> = cluster.primaries().collect();
     let replicas: Vec<_> = cluster.replicas().collect();
     // Nodes that reported `pg_is_in_recovery()` = false and then failed their
@@ -345,7 +351,10 @@ fn analyze(cluster: Cluster) -> AnalyzedCluster {
 
     // Multiple primaries - Critical (split brain)
     if primaries.len() + unknown_primaries.len() > 1 {
-        let split_brain_info = if unknown_primaries.is_empty() {
+        // The resolver's rules assume one primary and two replicas.
+        let split_brain_info = if node_count != EXPECTED_NODE_COUNT {
+            resolve_with_unexpected_node_count(&primaries, &unknown_primaries, node_count)
+        } else if unknown_primaries.is_empty() {
             resolve_split_brain(&primaries, &replicas)
         } else {
             resolve_without_primary_health(&primaries, &unknown_primaries)
@@ -367,10 +376,8 @@ fn analyze(cluster: Cluster) -> AnalyzedCluster {
         return AnalyzedCluster { cluster, verdict };
     }
 
-    if replicas.len() > 2 {
-        verdict.cluster_verdict = Some(ClusterVerdict::UnexpectedTopology {
-            replica_count: replicas.len(),
-        });
+    if node_count != EXPECTED_NODE_COUNT {
+        verdict.cluster_verdict = Some(ClusterVerdict::UnexpectedTopology { node_count });
         return AnalyzedCluster { cluster, verdict };
     }
 
@@ -2149,6 +2156,16 @@ mod cluster_state_tests {
         let actual = classify::classify(analyze(cluster));
 
         assert_eq!(refused_split_brain_candidates(&actual), vec![DB001, DB002]);
+        assert_eq!(
+            split_brain_info(&actual).findings,
+            vec![
+                SplitBrainFinding::UnexpectedNodeCount { node_count: 2 },
+                SplitBrainFinding::PrimaryHealthUnavailable {
+                    node: DB002.to_owned(),
+                    cause: Some(DbErrorKind::QueryFailed),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -2203,7 +2220,12 @@ mod cluster_state_tests {
             refused_split_brain_candidates(&actual),
             vec![DB001, DB002, DB003, DB004]
         );
-        assert_eq!(split_brain_info(&actual).findings.len(), 3);
+        let findings = &split_brain_info(&actual).findings;
+        assert_eq!(
+            findings.first(),
+            Some(&SplitBrainFinding::UnexpectedNodeCount { node_count: 4 })
+        );
+        assert_eq!(findings.len(), 4);
     }
 
     #[test]
@@ -2245,5 +2267,296 @@ mod cluster_state_tests {
             ),
             "expected Unknown NoNodesReachable with 0 reachable, got {actual:?}"
         );
+    }
+
+    fn unexpected_topology_node_count(health: &ClusterHealth) -> usize {
+        let ClusterHealth::Unknown {
+            cluster,
+            reason: Reason::UnexpectedTopology,
+            ..
+        } = health
+        else {
+            panic!("expected Unknown UnexpectedTopology, got {health:?}");
+        };
+        let Some(ClusterVerdict::UnexpectedTopology { node_count }) =
+            cluster.verdict.cluster_verdict()
+        else {
+            panic!("expected an UnexpectedTopology cluster verdict, got {health:?}");
+        };
+        *node_count
+    }
+
+    #[test]
+    fn two_nodes_primary_and_replica_is_unexpected_topology() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 1),
+            healthy_replica(2, DB002),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(unexpected_topology_node_count(&actual), 2);
+        assert_eq!(actual.cluster().verdict.node_verdicts(), &[]);
+    }
+
+    #[test]
+    fn single_primary_is_unexpected_topology() {
+        let cluster = make_cluster(vec![healthy_primary(1, DB001, 0)]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(unexpected_topology_node_count(&actual), 1);
+    }
+
+    #[test]
+    fn four_nodes_primary_and_three_replicas_is_unexpected_topology() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 3),
+            healthy_replica(2, DB002),
+            healthy_replica(3, DB003),
+            healthy_replica(4, DB004),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(unexpected_topology_node_count(&actual), 4);
+    }
+
+    #[test]
+    fn four_nodes_primary_two_replicas_and_unreachable_node_is_unexpected_topology() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 2),
+            healthy_replica(2, DB002),
+            healthy_replica(3, DB003),
+            make_node(4, DB004, Role::Unknown),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(unexpected_topology_node_count(&actual), 4);
+    }
+
+    /// The verdict for a split brain the resolver was not asked to resolve.
+    fn refused_for_node_count(node_count: usize, candidates: &[&str]) -> SplitBrainInfo {
+        SplitBrainInfo {
+            true_primary: candidates[0].to_owned(),
+            stale_primaries: candidates[1..].iter().map(|c| (*c).to_owned()).collect(),
+            resolution: SplitBrainResolution::Indeterminate,
+            confidence: Confidence::Refuse,
+            findings: vec![SplitBrainFinding::UnexpectedNodeCount { node_count }],
+        }
+    }
+
+    fn primary_on_timeline(id: u32, name: &str, timeline: i32, follower: &str) -> AnalyzedNode {
+        make_node(
+            id,
+            name,
+            Role::Primary {
+                health: Box::new(
+                    PrimaryHealthBuilder::new()
+                        .with_timeline(timeline)
+                        .with_followers(&[follower])
+                        .build(),
+                ),
+            },
+        )
+    }
+
+    fn replica_following(id: u32, name: &str, upstream: &AnalyzedNode) -> AnalyzedNode {
+        make_node(
+            id,
+            name,
+            Role::Replica {
+                health: Box::new(
+                    ReplicaHealthBuilder::new()
+                        .with_sender_host(&upstream.ip_address.to_string())
+                        .build(),
+                ),
+            },
+        )
+    }
+
+    #[test]
+    fn two_nodes_two_primaries_is_refused_split_brain() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 0),
+            healthy_primary(2, DB002, 0),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &refused_for_node_count(2, &[DB001, DB002])
+        );
+    }
+
+    #[test]
+    fn two_nodes_two_replicas_is_no_primary() {
+        let cluster = make_cluster(vec![healthy_replica(1, DB001), healthy_replica(2, DB002)]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Critical {
+                    reason: Reason::NoPrimary,
+                    ..
+                }
+            ),
+            "expected Critical NoPrimary, got {actual:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::different_timelines(10, 11)]
+    #[case::equal_timelines(10, 10)]
+    fn four_nodes_with_a_follower_on_each_primary_is_refused_split_brain(
+        #[case] db001_timeline: i32,
+        #[case] db002_timeline: i32,
+    ) {
+        let db001 = primary_on_timeline(1, DB001, db001_timeline, "dev_pg_app001_db003");
+        let db002 = primary_on_timeline(2, DB002, db002_timeline, "dev_pg_app001_db004");
+        let db003 = replica_following(3, DB003, &db001);
+        let db004 = replica_following(4, DB004, &db002);
+        let cluster = make_cluster(vec![db001, db002, db003, db004]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &refused_for_node_count(4, &[DB001, DB002])
+        );
+        let table = crate::v2::writer::render_for_tests(&actual);
+        assert!(
+            table.contains("REFUSE/SplitBrain: 4 nodes, expected 3; cannot resolve"),
+            "table was:\n{table}"
+        );
+    }
+
+    #[test]
+    fn four_nodes_three_primaries_on_three_timelines_is_refused_naming_all_three() {
+        let db001 = primary_on_timeline(1, DB001, 10, "dev_pg_app001_db004");
+        let db004 = replica_following(4, DB004, &db001);
+        let cluster = make_cluster(vec![
+            make_node(
+                3,
+                DB003,
+                Role::Primary {
+                    health: Box::new(PrimaryHealthBuilder::new().with_timeline(12).build()),
+                },
+            ),
+            make_node(
+                2,
+                DB002,
+                Role::Primary {
+                    health: Box::new(PrimaryHealthBuilder::new().with_timeline(11).build()),
+                },
+            ),
+            db001,
+            db004,
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &refused_for_node_count(4, &[DB001, DB002, DB003])
+        );
+    }
+
+    #[test]
+    fn four_nodes_primary_and_unknown_primary_is_refused_with_both_findings() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 2),
+            unknown_primary(2, DB002),
+            healthy_replica(3, DB003),
+            healthy_replica(4, DB004),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &SplitBrainInfo {
+                findings: vec![
+                    SplitBrainFinding::UnexpectedNodeCount { node_count: 4 },
+                    SplitBrainFinding::PrimaryHealthUnavailable {
+                        node: DB002.to_owned(),
+                        cause: Some(DbErrorKind::QueryFailed),
+                    },
+                ],
+                ..refused_for_node_count(4, &[DB001, DB002])
+            }
+        );
+        let table = crate::v2::writer::render_for_tests(&actual);
+        assert!(
+            table.contains(
+                "REFUSE/SplitBrain: 4 nodes, expected 3; \
+                 primary health check failed on db002@sto2 (query failed); cannot resolve"
+            ),
+            "table was:\n{table}"
+        );
+    }
+
+    #[test]
+    fn two_unreachable_nodes_is_no_nodes_reachable() {
+        let cluster = make_cluster(vec![
+            make_node(1, DB001, Role::Unknown),
+            make_node(2, DB002, Role::Unknown),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Unknown {
+                    reason: Reason::NoNodesReachable,
+                    ..
+                }
+            ),
+            "expected Unknown NoNodesReachable, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn three_nodes_never_yield_unexpected_topology() {
+        let roles = || {
+            vec![
+                Role::Unknown,
+                Role::UnknownPrimary,
+                Role::UnknownReplica,
+                Role::Primary {
+                    health: Box::new(make_primary_health(2, None)),
+                },
+                Role::Replica {
+                    health: Box::new(make_replica_health()),
+                },
+            ]
+        };
+
+        for first in roles() {
+            for second in roles() {
+                for third in roles() {
+                    let cluster = make_cluster(vec![
+                        make_node(1, DB001, first.clone()),
+                        make_node(2, DB002, second.clone()),
+                        make_node(3, DB003, third),
+                    ]);
+
+                    let actual = classify::classify(analyze(cluster));
+
+                    assert!(
+                        !matches!(
+                            actual.cluster().verdict.cluster_verdict(),
+                            Some(ClusterVerdict::UnexpectedTopology { .. })
+                        ),
+                        "3-node cluster yielded UnexpectedTopology: {actual:?}"
+                    );
+                }
+            }
+        }
     }
 }

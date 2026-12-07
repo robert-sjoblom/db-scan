@@ -7,6 +7,7 @@ use crate::{
             AnalyzedCluster, ClusterHealth, ClusterVerdict, Confidence, NodeVerdict, Reason,
             SplitBrainFinding, SplitBrainInfo, SplitBrainResolution, Verdict,
         },
+        cluster::EXPECTED_NODE_COUNT,
         scan::{
             AnalyzedNode, disk_check::DiskCheckOutcome, health_check_primary::ReplicationConnection,
         },
@@ -51,7 +52,7 @@ pub(crate) fn build_cluster_view(health: &ClusterHealth) -> ClusterView {
             let primary = build_primary_view(cluster, show_tl);
             let replicas =
                 build_replicas_view(cluster.cluster.primary(), &cluster.cluster.nodes, show_tl);
-            let reason_view = build_reason_view(*reason, &cluster.verdict);
+            let reason_view = build_reason_view(*reason, cluster);
             let disk = extract_disk_info(cluster);
             let failover = cluster.verdict.has_failover();
             log_degraded(cluster.name(), &reason_view.short, *lag);
@@ -68,7 +69,7 @@ pub(crate) fn build_cluster_view(health: &ClusterHealth) -> ClusterView {
         }
         ClusterHealth::Critical { cluster, reason } => {
             let (primary, replicas) = build_primary_replicas_for_critical(cluster, *reason);
-            let reason_view = build_reason_view(*reason, &cluster.verdict);
+            let reason_view = build_reason_view(*reason, cluster);
             let disk = extract_disk_info(cluster);
             log_critical(cluster, *reason, &reason_view.short);
             ClusterView {
@@ -87,7 +88,7 @@ pub(crate) fn build_cluster_view(health: &ClusterHealth) -> ClusterView {
             reachable_nodes,
             reason,
         } => {
-            let reason_view = build_reason_view(*reason, &cluster.verdict);
+            let reason_view = build_reason_view(*reason, cluster);
             let disk = extract_disk_info(cluster);
             tracing::warn!(
                 cluster = %cluster.name(),
@@ -95,13 +96,13 @@ pub(crate) fn build_cluster_view(health: &ClusterHealth) -> ClusterView {
                 reason = %reason_view.short,
                 "cluster state unknown"
             );
-            #[expect(clippy::cast_possible_truncation, reason = "we have 3 nodes total")]
             ClusterView {
                 status: Status::Unknown,
                 name: cluster.name().to_owned(),
                 primary: PrimaryView::Dash,
                 replicas: ReplicasView::Unknown {
-                    reachable: *reachable_nodes as u32,
+                    reachable: *reachable_nodes,
+                    nodes: cluster.cluster.nodes.len(),
                 },
                 lag_bytes: None,
                 disk,
@@ -279,12 +280,38 @@ fn build_split_brain_replicas(info: &SplitBrainInfo) -> ReplicasView {
     }
 }
 
-fn build_reason_view(reason: Reason, verdict: &Verdict) -> ReasonView {
-    let (short, details_json) = format_reason(reason, verdict);
-    ReasonView {
-        short,
-        details_json,
+fn build_reason_view(reason: Reason, cluster: &AnalyzedCluster) -> ReasonView {
+    let (short, details_json) = format_reason(reason, &cluster.verdict);
+    let node_count = cluster.cluster.nodes.len();
+    // These verdicts outrank UnexpectedTopology, and the node the cluster is
+    // missing may be the very one that would have changed them.
+    let outranks_topology = matches!(
+        reason,
+        Reason::NoPrimary | Reason::PrimaryHealthCheckFailed | Reason::NoNodesReachable
+    );
+    if !outranks_topology || node_count == EXPECTED_NODE_COUNT {
+        return ReasonView {
+            short,
+            details_json,
+        };
     }
+
+    let mut details = match serde_json::from_str(&details_json) {
+        Ok(serde_json::Value::Object(map)) => map,
+        Ok(_) | Err(_) => serde_json::Map::new(),
+    };
+    details.insert("node_count".to_owned(), node_count.into());
+    details.insert("expected_node_count".to_owned(), EXPECTED_NODE_COUNT.into());
+    ReasonView {
+        short: format!("{short} ({})", node_count_phrase(node_count)),
+        details_json: serde_json::Value::Object(details).to_string(),
+    }
+}
+
+/// `2 nodes, expected 3`, shared by every reason that reports the node count.
+fn node_count_phrase(node_count: usize) -> String {
+    let unit = if node_count == 1 { "node" } else { "nodes" };
+    format!("{node_count} {unit}, expected {EXPECTED_NODE_COUNT}")
 }
 
 fn log_degraded(cluster: &str, reason: &str, lag: u64) {
@@ -672,7 +699,19 @@ fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
         Reason::ArchivingDisabled => ("ArchivingDisabled".to_owned(), "{}".to_owned()),
         Reason::SyncCommitOff => ("SyncCommitOff".to_owned(), "{}".to_owned()),
         Reason::NoNodesReachable => ("NoNodesReachable".to_owned(), "{}".to_owned()),
-        Reason::UnexpectedTopology => ("UnexpectedTopology".to_owned(), "{}".to_owned()),
+        Reason::UnexpectedTopology => {
+            let Some(ClusterVerdict::UnexpectedTopology { node_count }) = verdict.cluster_verdict()
+            else {
+                return ("UnexpectedTopology".to_owned(), "{}".to_owned());
+            };
+            let short = format!("UnexpectedTopology: {}", node_count_phrase(*node_count));
+            let details = serde_json::json!({
+                "node_count": node_count,
+                "expected_node_count": EXPECTED_NODE_COUNT,
+            })
+            .to_string();
+            (short, details)
+        }
         Reason::PrimaryHealthCheckFailed => {
             let Some(ClusterVerdict::PrimaryHealthCheckFailed { node, cause }) =
                 verdict.cluster_verdict()
@@ -760,6 +799,14 @@ fn format_refuse(info: &SplitBrainInfo) -> String {
             SplitBrainFinding::PrimaryHealthUnavailable { .. } => {
                 Some(format_primary_health_unavailable(info))
             }
+            SplitBrainFinding::UnexpectedNodeCount { node_count } => {
+                let count = node_count_phrase(*node_count);
+                Some(if unread_primaries(info).is_empty() {
+                    format!("{count}; cannot resolve")
+                } else {
+                    format!("{count}; {}", format_primary_health_unavailable(info))
+                })
+            }
             SplitBrainFinding::ReplicaWalReceiverStale { .. }
             | SplitBrainFinding::PrimaryDoesNotSeeReplica(_)
             | SplitBrainFinding::BidirectionalFlushingConfirmed(_)
@@ -775,8 +822,14 @@ fn format_refuse(info: &SplitBrainInfo) -> String {
 /// Names every candidate primary whose health check failed; one unread
 /// candidate is enough to leave the split brain unresolved.
 fn format_primary_health_unavailable(info: &SplitBrainInfo) -> String {
-    let nodes: Vec<String> = info
-        .findings
+    format!(
+        "primary health check failed on {}; cannot resolve",
+        unread_primaries(info).join(", ")
+    )
+}
+
+fn unread_primaries(info: &SplitBrainInfo) -> Vec<String> {
+    info.findings
         .iter()
         .filter_map(|finding| {
             if let SplitBrainFinding::PrimaryHealthUnavailable { node, cause } = finding {
@@ -785,12 +838,7 @@ fn format_primary_health_unavailable(info: &SplitBrainInfo) -> String {
                 None
             }
         })
-        .collect();
-
-    format!(
-        "primary health check failed on {}; cannot resolve",
-        nodes.join(", ")
-    )
+        .collect()
 }
 
 /// `db002@sto2 (query failed)`, or the bare display name when no cause was recorded.
@@ -884,6 +932,7 @@ mod tests {
             tests_common::{
                 ClusterBuilder, NodeBuilder, PrimaryHealthBuilder, ReplicaHealthBuilder,
             },
+            writer::view::RenderMode,
         },
     };
 
@@ -1326,7 +1375,10 @@ mod tests {
 
         assert!(matches!(
             view.replicas,
-            ReplicasView::Unknown { reachable: 3 }
+            ReplicasView::Unknown {
+                reachable: 3,
+                nodes: 3
+            }
         ));
     }
 
@@ -1484,6 +1536,217 @@ mod tests {
                  PrimaryHealthCheckFailed: db001@sto1 (query failed)"
             ),
             "table was:\n{table}"
+        );
+    }
+
+    /// db001 primary and `size - 1` healthy replicas named db002 onwards.
+    fn cluster_of_size(size: u32) -> Cluster {
+        let nodes = (1..=size)
+            .map(|db| {
+                let builder =
+                    NodeBuilder::new(&format!("dev-pg-app001-db{db:03}.sto1.example.com"))
+                        .with_id(db);
+                if db == 1 {
+                    builder
+                        .with_primary(PrimaryHealthBuilder::new().with_replication(1).build())
+                        .build()
+                } else {
+                    builder
+                        .with_replica(ReplicaHealthBuilder::new().build())
+                        .build()
+                }
+            })
+            .collect();
+        ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(nodes)
+            .build()
+    }
+
+    #[rstest::rstest]
+    #[case::one_node(1, "UnexpectedTopology: 1 node, expected 3")]
+    #[case::two_nodes(2, "UnexpectedTopology: 2 nodes, expected 3")]
+    #[case::four_nodes(4, "UnexpectedTopology: 4 nodes, expected 3")]
+    #[case::five_nodes(5, "UnexpectedTopology: 5 nodes, expected 3")]
+    fn unexpected_topology_short_names_node_count(#[case] size: u32, #[case] expected: &str) {
+        let view = build_cluster_view(&analyze_cluster(cluster_of_size(size)));
+
+        assert!(matches!(view.status, Status::Unknown));
+        assert_eq!(view.reason.short, expected);
+    }
+
+    #[test]
+    fn unexpected_topology_details_carry_node_count_and_expected_count() {
+        let view = build_cluster_view(&analyze_cluster(cluster_of_size(4)));
+
+        let details: serde_json::Value = serde_json::from_str(&view.reason.details_json).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({ "node_count": 4, "expected_node_count": 3 })
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::one_node(1, "? (1 of 1 nodes reachable)")]
+    #[case::two_nodes(2, "? (2 of 2 nodes reachable)")]
+    #[case::four_nodes(4, "? (4 of 4 nodes reachable)")]
+    #[case::five_nodes(5, "? (5 of 5 nodes reachable)")]
+    fn unexpected_topology_replicas_column_names_reachable_and_total_nodes(
+        #[case] size: u32,
+        #[case] expected: &str,
+    ) {
+        let view = build_cluster_view(&analyze_cluster(cluster_of_size(size)));
+
+        assert!(matches!(view.primary, PrimaryView::Dash));
+        assert_eq!(view.replicas_content(RenderMode::Plain), expected);
+    }
+
+    #[test]
+    fn unexpected_topology_row_renders_dash_primary_and_node_counts() {
+        let table = crate::v2::writer::render_for_tests(&analyze_cluster(cluster_of_size(2)));
+
+        assert!(
+            table.contains(
+                "UNKNOWN  dev-pg-app001 -       ? (2 of 2 nodes reachable) -   \
+                 UnexpectedTopology: 2 nodes, expected 3"
+            ),
+            "table was:\n{table}"
+        );
+    }
+
+    #[test]
+    fn unreachable_two_node_cluster_row_has_no_fixed_replica_denominator() {
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(vec![
+                failed_node(1, DB001, Role::Unknown, None),
+                failed_node(2, DB002, Role::Unknown, None),
+            ])
+            .build();
+
+        let view = build_cluster_view(&analyze_cluster(cluster));
+
+        assert_eq!(view.reason.short, "NoNodesReachable (2 nodes, expected 3)");
+        assert_eq!(
+            view.replicas_content(RenderMode::Plain),
+            "? (0 of 2 nodes reachable)"
+        );
+    }
+
+    fn replica_node(id: u32, name: &str) -> AnalyzedNode {
+        NodeBuilder::new(name)
+            .with_id(id)
+            .with_replica(ReplicaHealthBuilder::new().build())
+            .build()
+    }
+
+    fn view_of(nodes: Vec<AnalyzedNode>) -> ClusterView {
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(nodes)
+            .build();
+        build_cluster_view(&analyze_cluster(cluster))
+    }
+
+    fn details_of(view: &ClusterView) -> serde_json::Value {
+        serde_json::from_str(&view.reason.details_json).unwrap()
+    }
+
+    #[test]
+    fn no_primary_in_short_cluster_names_node_count() {
+        let view = view_of(vec![replica_node(1, DB001), replica_node(2, DB002)]);
+
+        assert_eq!(view.reason.short, "NoPrimary (2 nodes, expected 3)");
+        assert_eq!(
+            details_of(&view),
+            serde_json::json!({ "node_count": 2, "expected_node_count": 3 })
+        );
+    }
+
+    #[test]
+    fn no_primary_in_single_node_cluster_names_node_count() {
+        let view = view_of(vec![replica_node(1, DB001)]);
+
+        assert_eq!(view.reason.short, "NoPrimary (1 node, expected 3)");
+    }
+
+    #[test]
+    fn primary_health_check_failed_in_short_cluster_names_node_count() {
+        let view = view_of(vec![
+            failed_node(
+                1,
+                DB001,
+                Role::UnknownPrimary,
+                Some(DbErrorKind::QueryFailed),
+            ),
+            replica_node(2, DB002),
+        ]);
+
+        assert_eq!(
+            view.reason.short,
+            "PrimaryHealthCheckFailed: db001@sto1 (query failed) (2 nodes, expected 3)"
+        );
+        assert_eq!(
+            details_of(&view),
+            serde_json::json!({
+                "node": DB001,
+                "cause": "QueryFailed",
+                "node_count": 2,
+                "expected_node_count": 3
+            })
+        );
+    }
+
+    #[test]
+    fn no_nodes_reachable_in_oversized_cluster_names_node_count() {
+        let view = view_of(
+            (1..=4)
+                .map(|db| {
+                    failed_node(
+                        db,
+                        &format!("dev-pg-app001-db{db:03}.sto1.example.com"),
+                        Role::Unknown,
+                        None,
+                    )
+                })
+                .collect(),
+        );
+
+        assert_eq!(view.reason.short, "NoNodesReachable (4 nodes, expected 3)");
+        assert_eq!(
+            details_of(&view),
+            serde_json::json!({ "node_count": 4, "expected_node_count": 3 })
+        );
+    }
+
+    #[test]
+    fn three_node_reasons_carry_no_node_count() {
+        let no_primary = view_of(vec![
+            replica_node(1, DB001),
+            replica_node(2, DB002),
+            replica_node(3, DB003),
+        ]);
+        let unreachable = view_of(vec![
+            failed_node(1, DB001, Role::Unknown, None),
+            failed_node(2, DB002, Role::Unknown, None),
+            failed_node(3, DB003, Role::Unknown, None),
+        ]);
+        let primary_unread = build_cluster_view(&analyze_cluster(
+            cluster_with_only_db001_unknown_primary(Some(DbErrorKind::QueryFailed)),
+        ));
+
+        assert_eq!(no_primary.reason.short, "NoPrimary");
+        assert_eq!(no_primary.reason.details_json, "{}");
+        assert_eq!(unreachable.reason.short, "NoNodesReachable");
+        assert_eq!(unreachable.reason.details_json, "{}");
+        assert_eq!(
+            unreachable.replicas_content(RenderMode::Plain),
+            "?/2 (0 reachable)"
+        );
+        assert_eq!(
+            primary_unread.reason.short,
+            "PrimaryHealthCheckFailed: db001@sto1 (query failed)"
+        );
+        assert_eq!(
+            details_of(&primary_unread),
+            serde_json::json!({ "node": DB001, "cause": "QueryFailed" })
         );
     }
 }

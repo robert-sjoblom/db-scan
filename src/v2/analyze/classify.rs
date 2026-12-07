@@ -154,7 +154,7 @@ mod tests {
     #[case::writes_unprotected(ClusterVerdict::WritesUnprotected, Reason::WritesUnprotected)]
     #[case::no_primary(ClusterVerdict::NoPrimary, Reason::NoPrimary)]
     #[case::no_nodes_reachable(ClusterVerdict::NoNodesReachable, Reason::NoNodesReachable)]
-    #[case::unexpected_topology(ClusterVerdict::UnexpectedTopology { replica_count: 5 }, Reason::UnexpectedTopology)]
+    #[case::unexpected_topology(ClusterVerdict::UnexpectedTopology { node_count: 5 }, Reason::UnexpectedTopology)]
     #[case::primary_health_check_failed(
         ClusterVerdict::PrimaryHealthCheckFailed { node: "db001".into(), cause: None },
         Reason::PrimaryHealthCheckFailed

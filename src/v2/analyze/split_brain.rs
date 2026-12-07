@@ -50,7 +50,8 @@ pub enum SplitBrainResolution {
         fork_lsn: Option<String>,
     },
     /// Cannot determine true primary - timelines equal with no replica evidence,
-    /// or a candidate primary's health check failed.
+    /// a candidate primary's health check failed, or the cluster does not have
+    /// the expected number of nodes.
     Indeterminate,
 }
 
@@ -127,6 +128,11 @@ pub enum SplitBrainFinding {
     PrimaryHealthUnavailable {
         node: NodeName,
         cause: Option<DbErrorKind>,
+    },
+    /// The cluster does not have the expected number of nodes. The resolution
+    /// rules assume one primary and two replicas, so no winner is picked.
+    UnexpectedNodeCount {
+        node_count: usize,
     },
 }
 
@@ -237,6 +243,41 @@ pub(super) fn resolve_without_primary_health(
         "resolve_without_primary_health requires at least 2 candidates, one without health data"
     );
 
+    refused(primaries, unknown_primaries, Vec::new())
+}
+
+/// Split brain in a cluster whose node count is not the expected one.
+///
+/// The resolution rules assume one primary and two replicas; with any other
+/// size the follower and timeline evidence can contradict itself, so the
+/// candidates are left uncompared. The result is always `Indeterminate` with an
+/// `UnexpectedNodeCount` finding, followed by one `PrimaryHealthUnavailable`
+/// finding per unread candidate. `true_primary` is the first candidate by name
+/// and carries no evidence.
+pub(super) fn resolve_with_unexpected_node_count(
+    primaries: &[&AnalyzedNode],
+    unknown_primaries: &[&AnalyzedNode],
+    node_count: usize,
+) -> SplitBrainInfo {
+    assert!(
+        primaries.len() + unknown_primaries.len() >= 2,
+        "resolve_with_unexpected_node_count requires at least 2 candidates"
+    );
+
+    refused(
+        primaries,
+        unknown_primaries,
+        vec![SplitBrainFinding::UnexpectedNodeCount { node_count }],
+    )
+}
+
+/// An unresolved split brain: every candidate listed in name order, `findings`
+/// first and then one `PrimaryHealthUnavailable` per unread candidate.
+fn refused(
+    primaries: &[&AnalyzedNode],
+    unknown_primaries: &[&AnalyzedNode],
+    mut findings: Vec<SplitBrainFinding>,
+) -> SplitBrainInfo {
     let by_name = |a: &&AnalyzedNode, b: &&AnalyzedNode| a.node_name.cmp(&b.node_name);
 
     let mut candidates: Vec<&AnalyzedNode> = primaries
@@ -248,13 +289,14 @@ pub(super) fn resolve_without_primary_health(
 
     let mut unread = unknown_primaries.to_vec();
     unread.sort_by(by_name);
-    let findings: Vec<SplitBrainFinding> = unread
-        .iter()
-        .map(|n| SplitBrainFinding::PrimaryHealthUnavailable {
-            node: n.node_name.clone(),
-            cause: n.errors.first().copied(),
-        })
-        .collect();
+    findings.extend(
+        unread
+            .iter()
+            .map(|n| SplitBrainFinding::PrimaryHealthUnavailable {
+                node: n.node_name.clone(),
+                cause: n.errors.first().copied(),
+            }),
+    );
 
     SplitBrainInfo {
         true_primary: candidates[0].node_name.clone(),
@@ -494,7 +536,8 @@ fn determine_confidence_level(finding: &SplitBrainFinding, true_primary: &str) -
         | SplitBrainFinding::SynchronousCommitWeakened { .. }
         | SplitBrainFinding::SyncQuorumDisabled { .. }
         | SplitBrainFinding::DivergentReplicaWal { .. }
-        | SplitBrainFinding::PrimaryHealthUnavailable { .. } => Confidence::Refuse,
+        | SplitBrainFinding::PrimaryHealthUnavailable { .. }
+        | SplitBrainFinding::UnexpectedNodeCount { .. } => Confidence::Refuse,
         // A quorum-blocked primary cannot have ack'd writes. When it's a stale
         // primary, that's the proof behind the resolution -- benign. When it's
         // the primary we elected, we're keeping one that can't currently ack:
@@ -951,6 +994,11 @@ mod tests {
     )]
     #[case::primary_health_unavailable(
         SplitBrainFinding::PrimaryHealthUnavailable { node: "db002".to_owned(), cause: None },
+        "db001",
+        Confidence::Refuse
+    )]
+    #[case::unexpected_node_count(
+        SplitBrainFinding::UnexpectedNodeCount { node_count: 4 },
         "db001",
         Confidence::Refuse
     )]

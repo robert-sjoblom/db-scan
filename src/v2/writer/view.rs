@@ -1,3 +1,5 @@
+use crate::v2::cluster::{EXPECTED_NODE_COUNT, EXPECTED_REPLICA_COUNT};
+
 use super::units::to_superscript;
 
 pub(crate) const RESET: &str = "\x1b[0m";
@@ -100,7 +102,8 @@ pub(crate) enum ReplicasView {
     None,
     List(Vec<ReplicaView>),
     Unknown {
-        reachable: u32,
+        reachable: usize,
+        nodes: usize,
     },
     /// (`replica_node`, `true_primary_node`) pairs for split-brain following display.
     SplitBrainFollowing(Vec<(NodeView, NodeView)>),
@@ -120,7 +123,15 @@ impl ReplicasView {
                     .collect::<Vec<_>>()
                     .join(",")
             }
-            ReplicasView::Unknown { reachable } => format!("?/2 ({} reachable)", reachable),
+            ReplicasView::Unknown { reachable, nodes } => {
+                if *nodes == EXPECTED_NODE_COUNT {
+                    format!("?/{} ({} reachable)", EXPECTED_REPLICA_COUNT, reachable)
+                } else {
+                    // The replica count is unknown for any other size, so the
+                    // denominator is left out.
+                    format!("? ({} of {} nodes reachable)", reachable, nodes)
+                }
+            }
             ReplicasView::SplitBrainFollowing(pairs) => {
                 if pairs.is_empty() {
                     return "-".to_owned();
