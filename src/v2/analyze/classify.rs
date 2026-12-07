@@ -1,5 +1,6 @@
-use crate::v2::analyze::{
-    AnalyzedCluster, ClusterHealth, ClusterVerdict, NodeVerdict, Reason, Tier,
+use crate::v2::{
+    analyze::{AnalyzedCluster, ClusterHealth, ClusterVerdict, NodeVerdict, Reason, Tier},
+    scan::Role,
 };
 
 pub(super) fn classify(analyzed: AnalyzedCluster) -> ClusterHealth {
@@ -24,8 +25,12 @@ pub(super) fn classify(analyzed: AnalyzedCluster) -> ClusterHealth {
                 reason,
             },
             Tier::Unknown => ClusterHealth::Unknown {
-                reachable_nodes: analyzed.cluster.primaries().count()
-                    + analyzed.cluster.replicas().count(),
+                reachable_nodes: analyzed
+                    .cluster
+                    .nodes()
+                    .iter()
+                    .filter(|n| !matches!(n.role, Role::Unknown))
+                    .count(),
                 cluster: analyzed,
                 reason,
             },
@@ -46,6 +51,7 @@ impl From<&ClusterVerdict> for Reason {
             ClusterVerdict::NoPrimary => Self::NoPrimary,
             ClusterVerdict::NoNodesReachable => Self::NoNodesReachable,
             ClusterVerdict::UnexpectedTopology { .. } => Self::UnexpectedTopology,
+            ClusterVerdict::PrimaryHealthCheckFailed { .. } => Self::PrimaryHealthCheckFailed,
         }
     }
 }
@@ -64,7 +70,9 @@ impl From<&NodeVerdict> for Option<Reason> {
             NodeVerdict::NotStreaming => Some(Reason::RebuildingReplica), //?
             NodeVerdict::NotInQuorum => Some(Reason::NotInQuorum),
             NodeVerdict::SyncCommitOff => Some(Reason::SyncCommitOff),
-            NodeVerdict::Unreachable { .. } => Some(Reason::ReducedRedundancy),
+            NodeVerdict::Unreachable { .. } | NodeVerdict::HealthCheckFailed { .. } => {
+                Some(Reason::ReducedRedundancy)
+            }
         }
     }
 }
@@ -87,7 +95,9 @@ impl From<&Reason> for Tier {
             | Reason::ArchiveFailure
             | Reason::ArchivingDisabled
             | Reason::FilesystemErrors => Self::Critical,
-            Reason::NoNodesReachable | Reason::UnexpectedTopology => Self::Unknown,
+            Reason::NoNodesReachable
+            | Reason::UnexpectedTopology
+            | Reason::PrimaryHealthCheckFailed => Self::Unknown,
         }
     }
 }
@@ -118,6 +128,7 @@ mod tests {
             // Unknown tier (rank arbitrary; not compared with other tiers).
             Reason::NoNodesReachable => 0,
             Reason::UnexpectedTopology => 1,
+            Reason::PrimaryHealthCheckFailed => 2,
             // Degraded tier, least -> most severe.
             Reason::DiskIoErrors => 10,
             Reason::NotInQuorum => 11,
@@ -144,6 +155,10 @@ mod tests {
     #[case::no_primary(ClusterVerdict::NoPrimary, Reason::NoPrimary)]
     #[case::no_nodes_reachable(ClusterVerdict::NoNodesReachable, Reason::NoNodesReachable)]
     #[case::unexpected_topology(ClusterVerdict::UnexpectedTopology { replica_count: 5 }, Reason::UnexpectedTopology)]
+    #[case::primary_health_check_failed(
+        ClusterVerdict::PrimaryHealthCheckFailed { node: "db001".into(), cause: None },
+        Reason::PrimaryHealthCheckFailed
+    )]
     fn cluster_verdict_to_reason(#[case] input: ClusterVerdict, #[case] expected: Reason) {
         assert_eq!(Reason::from(&input), expected);
     }
@@ -175,6 +190,7 @@ mod tests {
     #[case::not_streaming(NodeVerdict::NotStreaming, Some(Reason::RebuildingReplica))]
     #[case::not_in_quorum(NodeVerdict::NotInQuorum, Some(Reason::NotInQuorum))]
     #[case::unreachable(NodeVerdict::Unreachable { cause: None }, Some(Reason::ReducedRedundancy))]
+    #[case::health_check_failed(NodeVerdict::HealthCheckFailed { cause: None }, Some(Reason::ReducedRedundancy))]
     #[case::is_failover_node(NodeVerdict::IsFailoverNode, None)]
     fn node_verdict_to_reason(#[case] input: NodeVerdict, #[case] expected: Option<Reason>) {
         assert_eq!(Option::<Reason>::from(&input), expected);
@@ -198,6 +214,7 @@ mod tests {
     #[case::sync_commit_off(Reason::SyncCommitOff, Tier::Critical)]
     #[case::no_nodes_reachable(Reason::NoNodesReachable, Tier::Unknown)]
     #[case::unexpected_topology(Reason::UnexpectedTopology, Tier::Unknown)]
+    #[case::primary_health_check_failed(Reason::PrimaryHealthCheckFailed, Tier::Unknown)]
     fn reason_to_tier(#[case] input: Reason, #[case] expected: Tier) {
         assert_eq!(Tier::from(&input), expected);
     }

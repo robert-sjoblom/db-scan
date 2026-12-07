@@ -226,6 +226,7 @@ fn build_primary_replicas_for_critical(
         | Reason::SyncCommitOff
         | Reason::NoNodesReachable
         | Reason::UnexpectedTopology
+        | Reason::PrimaryHealthCheckFailed
         | Reason::DiskIoErrors
         | Reason::FilesystemErrors => {
             let show_tl = timelines_differ(&cluster.cluster.nodes);
@@ -343,6 +344,7 @@ fn log_critical(cluster: &AnalyzedCluster, reason: Reason, reason_str: &str) {
         | Reason::SyncCommitOff
         | Reason::NoNodesReachable
         | Reason::UnexpectedTopology
+        | Reason::PrimaryHealthCheckFailed
         | Reason::DiskIoErrors
         | Reason::FilesystemErrors => {
             tracing::error!(
@@ -500,7 +502,20 @@ fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
                     }
                 })
                 .collect();
-            if unreachable.is_empty() {
+            // Answered the connection, then failed the health check: worded apart
+            // from the unreachable nodes so the operator knows the host is up.
+            let health_check_failed: Vec<(&str, Option<DbErrorKind>)> = verdict
+                .node_verdicts()
+                .iter()
+                .filter_map(|(name, v)| {
+                    if let NodeVerdict::HealthCheckFailed { cause } = v {
+                        Some((name.as_str(), *cause))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if unreachable.is_empty() && health_check_failed.is_empty() {
                 return ("ReducedRedundancy".to_owned(), "{}".to_owned());
             }
             let nodes: Vec<String> = unreachable
@@ -509,16 +524,33 @@ fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
                     Some(cause) => format!("{} {cause}", extract_db_number(name)),
                     None => extract_db_number(name),
                 })
+                .chain(health_check_failed.iter().map(|(name, cause)| match cause {
+                    Some(cause) => {
+                        format!("{} health check failed ({cause})", extract_db_number(name))
+                    }
+                    None => format!("{} health check failed", extract_db_number(name)),
+                }))
                 .collect();
             let short = format!("ReducedRedundancy: {}", nodes.join(", "));
-            let details = serde_json::json!({
-                "unreachable": unreachable
-                    .iter()
-                    .map(|(node, cause)| serde_json::json!({ "node": node, "cause": cause }))
-                    .collect::<Vec<_>>()
-            })
-            .to_string();
-            (short, details)
+            let node_list = |entries: &[(&str, Option<DbErrorKind>)]| {
+                serde_json::Value::from(
+                    entries
+                        .iter()
+                        .map(|(node, cause)| serde_json::json!({ "node": node, "cause": cause }))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let mut details = serde_json::Map::new();
+            if !unreachable.is_empty() {
+                details.insert("unreachable".to_owned(), node_list(&unreachable));
+            }
+            if !health_check_failed.is_empty() {
+                details.insert(
+                    "health_check_failed".to_owned(),
+                    node_list(&health_check_failed),
+                );
+            }
+            (short, serde_json::Value::Object(details).to_string())
         }
         Reason::HighReplicationLag => ("HighReplicationLag".to_owned(), "{}".to_owned()),
         Reason::RebuildingReplica => ("RebuildingReplica".to_owned(), "{}".to_owned()),
@@ -641,6 +673,19 @@ fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
         Reason::SyncCommitOff => ("SyncCommitOff".to_owned(), "{}".to_owned()),
         Reason::NoNodesReachable => ("NoNodesReachable".to_owned(), "{}".to_owned()),
         Reason::UnexpectedTopology => ("UnexpectedTopology".to_owned(), "{}".to_owned()),
+        Reason::PrimaryHealthCheckFailed => {
+            let Some(ClusterVerdict::PrimaryHealthCheckFailed { node, cause }) =
+                verdict.cluster_verdict()
+            else {
+                return ("PrimaryHealthCheckFailed".to_owned(), "{}".to_owned());
+            };
+            let short = format!(
+                "PrimaryHealthCheckFailed: {}",
+                node_with_cause(node, *cause)
+            );
+            let details = serde_json::json!({ "node": node, "cause": cause }).to_string();
+            (short, details)
+        }
         Reason::DiskIoErrors => {
             let entry = verdict.node_verdicts().iter().find_map(|(name, v)| {
                 if let NodeVerdict::DiskIoErrors { io, block } = v {
@@ -712,6 +757,9 @@ fn format_refuse(info: &SplitBrainInfo) -> String {
                 "synchronous_standby_names empty/unparseable on {}",
                 primary
             )),
+            SplitBrainFinding::PrimaryHealthUnavailable { .. } => {
+                Some(format_primary_health_unavailable(info))
+            }
             SplitBrainFinding::ReplicaWalReceiverStale { .. }
             | SplitBrainFinding::PrimaryDoesNotSeeReplica(_)
             | SplitBrainFinding::BidirectionalFlushingConfirmed(_)
@@ -722,6 +770,35 @@ fn format_refuse(info: &SplitBrainInfo) -> String {
         .unwrap_or_else(|| "sanity gate failed".to_owned());
 
     format!("REFUSE/SplitBrain: {}", gate)
+}
+
+/// Names every candidate primary whose health check failed; one unread
+/// candidate is enough to leave the split brain unresolved.
+fn format_primary_health_unavailable(info: &SplitBrainInfo) -> String {
+    let nodes: Vec<String> = info
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            if let SplitBrainFinding::PrimaryHealthUnavailable { node, cause } = finding {
+                Some(node_with_cause(node, *cause))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    format!(
+        "primary health check failed on {}; cannot resolve",
+        nodes.join(", ")
+    )
+}
+
+/// `db002@sto2 (query failed)`, or the bare display name when no cause was recorded.
+fn node_with_cause(node: &str, cause: Option<DbErrorKind>) -> String {
+    match cause {
+        Some(cause) => format!("{} ({cause})", extract_db_number(node)),
+        None => extract_db_number(node),
+    }
 }
 
 /// The variant-to-action mapping from ADR-002 §4: name the action.
@@ -803,6 +880,7 @@ mod tests {
         v2::{
             analyze::{Confidence, SplitBrainFinding, analyze_cluster},
             cluster::Cluster,
+            scan::Role,
             tests_common::{
                 ClusterBuilder, NodeBuilder, PrimaryHealthBuilder, ReplicaHealthBuilder,
             },
@@ -1105,6 +1183,307 @@ mod tests {
         assert!(
             short.starts_with("CONFLICTING/SplitBrain: keep db002"),
             "short was: {short}"
+        );
+    }
+
+    const DB001: &str = "dev-pg-app001-db001.sto1.example.com";
+    const DB002: &str = "dev-pg-app001-db002.sto2.example.com";
+    const DB003: &str = "dev-pg-app001-db003.sto3.example.com";
+
+    fn failed_node(id: u32, name: &str, role: Role, cause: Option<DbErrorKind>) -> AnalyzedNode {
+        let mut node = NodeBuilder::new(name).with_id(id).build_with_role(role);
+        node.errors = cause.into_iter().collect();
+        node
+    }
+
+    /// db001 primary streaming to db002; db003 answered as a replica and then
+    /// failed its health check with `cause`.
+    fn cluster_with_db003_health_check_failed(cause: Option<DbErrorKind>) -> Cluster {
+        let primary = NodeBuilder::new(DB001)
+            .with_id(1)
+            .with_primary(PrimaryHealthBuilder::new().with_replication(1).build())
+            .build();
+        let replica = NodeBuilder::new(DB002)
+            .with_id(2)
+            .with_replica(ReplicaHealthBuilder::new().build())
+            .build();
+        ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(vec![
+                primary,
+                replica,
+                failed_node(3, DB003, Role::UnknownReplica, cause),
+            ])
+            .build()
+    }
+
+    #[test]
+    fn reduced_redundancy_short_names_failed_health_check_and_cause() {
+        let health = analyze_cluster(cluster_with_db003_health_check_failed(Some(
+            DbErrorKind::InvalidResponse,
+        )));
+
+        let view = build_cluster_view(&health);
+
+        assert_eq!(
+            view.reason.short,
+            "ReducedRedundancy: db003@sto3 health check failed (invalid response)"
+        );
+    }
+
+    #[test]
+    fn reduced_redundancy_short_names_failed_health_check_without_cause() {
+        let health = analyze_cluster(cluster_with_db003_health_check_failed(None));
+
+        let view = build_cluster_view(&health);
+
+        assert_eq!(
+            view.reason.short,
+            "ReducedRedundancy: db003@sto3 health check failed"
+        );
+    }
+
+    #[test]
+    fn reduced_redundancy_details_list_failed_health_checks_separately() {
+        let health = analyze_cluster(cluster_with_db003_health_check_failed(Some(
+            DbErrorKind::InvalidResponse,
+        )));
+
+        let view = build_cluster_view(&health);
+
+        let details: serde_json::Value = serde_json::from_str(&view.reason.details_json).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({
+                "health_check_failed": [
+                    { "node": DB003, "cause": "InvalidResponse" }
+                ]
+            })
+        );
+    }
+
+    fn cluster_with_only_db001_unknown_primary(cause: Option<DbErrorKind>) -> Cluster {
+        let replica = |id, name| {
+            NodeBuilder::new(name)
+                .with_id(id)
+                .with_replica(ReplicaHealthBuilder::new().build())
+                .build()
+        };
+        ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(vec![
+                failed_node(1, DB001, Role::UnknownPrimary, cause),
+                replica(2, DB002),
+                replica(3, DB003),
+            ])
+            .build()
+    }
+
+    #[test]
+    fn primary_health_check_failed_short_names_node_and_cause() {
+        let health = analyze_cluster(cluster_with_only_db001_unknown_primary(Some(
+            DbErrorKind::QueryFailed,
+        )));
+
+        let view = build_cluster_view(&health);
+
+        assert!(matches!(view.status, Status::Unknown));
+        assert_eq!(
+            view.reason.short,
+            "PrimaryHealthCheckFailed: db001@sto1 (query failed)"
+        );
+    }
+
+    #[test]
+    fn primary_health_check_failed_short_names_node_without_cause() {
+        let health = analyze_cluster(cluster_with_only_db001_unknown_primary(None));
+
+        let view = build_cluster_view(&health);
+
+        assert_eq!(view.reason.short, "PrimaryHealthCheckFailed: db001@sto1");
+    }
+
+    #[test]
+    fn primary_health_check_failed_details_carry_full_node_name_and_cause() {
+        let health = analyze_cluster(cluster_with_only_db001_unknown_primary(Some(
+            DbErrorKind::QueryFailed,
+        )));
+
+        let view = build_cluster_view(&health);
+
+        let details: serde_json::Value = serde_json::from_str(&view.reason.details_json).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({ "node": DB001, "cause": "QueryFailed" })
+        );
+    }
+
+    #[test]
+    fn primary_health_check_failed_counts_every_answering_node_as_reachable() {
+        let health = analyze_cluster(cluster_with_only_db001_unknown_primary(Some(
+            DbErrorKind::QueryFailed,
+        )));
+
+        let view = build_cluster_view(&health);
+
+        assert!(matches!(
+            view.replicas,
+            ReplicasView::Unknown { reachable: 3 }
+        ));
+    }
+
+    #[test]
+    fn refuse_names_primary_whose_health_check_failed() {
+        let primary = NodeBuilder::new(DB001)
+            .with_id(1)
+            .with_primary(PrimaryHealthBuilder::new().with_replication(1).build())
+            .build();
+        let replica = NodeBuilder::new(DB003)
+            .with_id(3)
+            .with_replica(ReplicaHealthBuilder::new().build())
+            .build();
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(vec![
+                primary,
+                failed_node(
+                    2,
+                    DB002,
+                    Role::UnknownPrimary,
+                    Some(DbErrorKind::QueryFailed),
+                ),
+                replica,
+            ])
+            .build();
+
+        let view = build_cluster_view(&analyze_cluster(cluster));
+
+        assert!(matches!(view.status, Status::Critical));
+        assert_eq!(
+            view.reason.short,
+            "REFUSE/SplitBrain: primary health check failed on db002@sto2 (query failed); \
+             cannot resolve"
+        );
+    }
+
+    #[test]
+    fn refuse_names_every_primary_whose_health_check_failed() {
+        let info = SplitBrainInfo {
+            true_primary: DB001.to_owned(),
+            stale_primaries: vec![DB002.to_owned()],
+            resolution: SplitBrainResolution::Indeterminate,
+            confidence: Confidence::Refuse,
+            findings: vec![
+                SplitBrainFinding::PrimaryHealthUnavailable {
+                    node: DB001.to_owned(),
+                    cause: Some(DbErrorKind::InvalidResponse),
+                },
+                SplitBrainFinding::PrimaryHealthUnavailable {
+                    node: DB002.to_owned(),
+                    cause: None,
+                },
+            ],
+        };
+
+        let (short, details) = split_brain_reason(&info);
+
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: primary health check failed on db001@sto1 (invalid response), \
+             db002@sto2; cannot resolve"
+        );
+        assert!(
+            details.contains("PrimaryHealthUnavailable"),
+            "details were: {details}"
+        );
+    }
+
+    #[test]
+    fn reduced_redundancy_lists_unreachable_then_failed_health_check() {
+        let primary = NodeBuilder::new(DB001)
+            .with_id(1)
+            .with_primary(PrimaryHealthBuilder::new().build())
+            .build();
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(vec![
+                primary,
+                failed_node(
+                    2,
+                    DB002,
+                    Role::UnknownReplica,
+                    Some(DbErrorKind::QueryFailed),
+                ),
+                failed_node(3, DB003, Role::Unknown, Some(DbErrorKind::StartingUp)),
+            ])
+            .build();
+        let health = analyze_cluster(cluster);
+        let ClusterHealth::Critical { cluster, .. } = &health else {
+            panic!("expected Critical (no streaming replica), got {health:?}");
+        };
+
+        let (short, details) = format_reason(Reason::ReducedRedundancy, &cluster.verdict);
+
+        assert_eq!(
+            short,
+            "ReducedRedundancy: db003@sto3 starting up, \
+             db002@sto2 health check failed (query failed)"
+        );
+        let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({
+                "unreachable": [{ "node": DB003, "cause": "StartingUp" }],
+                "health_check_failed": [{ "node": DB002, "cause": "QueryFailed" }]
+            })
+        );
+    }
+
+    #[test]
+    fn refused_split_brain_row_renders_candidates_by_name_and_no_replicas() {
+        let primary = NodeBuilder::new(DB001)
+            .with_id(1)
+            .with_primary(PrimaryHealthBuilder::new().with_replication(1).build())
+            .build();
+        let replica = NodeBuilder::new(DB003)
+            .with_id(3)
+            .with_replica(ReplicaHealthBuilder::new().build())
+            .build();
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(vec![
+                primary,
+                failed_node(
+                    2,
+                    DB002,
+                    Role::UnknownPrimary,
+                    Some(DbErrorKind::QueryFailed),
+                ),
+                replica,
+            ])
+            .build();
+
+        let table = crate::v2::writer::render_for_tests(&analyze_cluster(cluster));
+
+        assert!(
+            table.contains(
+                "CRITICAL dev-pg-app001 db001@sto1 vs db002@sto2 -        -   \
+                 REFUSE/SplitBrain: primary health check failed on db002@sto2 (query failed); \
+                 cannot resolve"
+            ),
+            "table was:\n{table}"
+        );
+    }
+
+    #[test]
+    fn primary_health_check_failed_row_renders_dash_primary_and_reachable_count() {
+        let health = analyze_cluster(cluster_with_only_db001_unknown_primary(Some(
+            DbErrorKind::QueryFailed,
+        )));
+
+        let table = crate::v2::writer::render_for_tests(&health);
+
+        assert!(
+            table.contains(
+                "UNKNOWN  dev-pg-app001 -       ?/2 (3 reachable) -   \
+                 PrimaryHealthCheckFailed: db001@sto1 (query failed)"
+            ),
+            "table was:\n{table}"
         );
     }
 }

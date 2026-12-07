@@ -254,7 +254,7 @@ Notes on the format:
 - All replicas streaming
 
 ### Degraded ⚠️
-- **OneReplicaDown**: One replica unavailable
+- **ReducedRedundancy**: A node is unreachable, or a replica accepted the connection and then failed its health check
 - **HighReplicationLag**: Lag exceeds 5 second threshold
 - **RebuildingReplica**: Replica is rebuilding (no WAL receiver)
 - **ChainedReplica**: Cascading replication detected
@@ -262,7 +262,7 @@ Notes on the format:
 
 ### Critical 🚨
 - **NoPrimary**: No primary node found
-- **SplitBrain**: Multiple primaries detected
+- **SplitBrain**: Multiple primaries detected. A node that reports itself as primary and then fails its health check counts as one; the verdict is then `REFUSE/SplitBrain` and names that node
 - **WritesBlocked**: Primary with sync_commit=on but no replicas
 - **WritesUnprotected**: Primary with sync_commit=off and no replicas
 - **ArchiveFailure**: WAL archiving is enabled but has never successfully archived
@@ -271,6 +271,7 @@ Notes on the format:
 ### Unknown ❓
 - **NoNodesReachable**: Cannot connect to any nodes
 - **UnexpectedTopology**: Cluster has unexpected node count
+- **PrimaryHealthCheckFailed**: The only primary accepted the connection and then failed its health check
 
 ## Architecture
 

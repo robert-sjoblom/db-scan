@@ -328,6 +328,23 @@ pub(super) fn check_unreachable(
     );
 }
 
+/// Flags a replica that accepted the connection and then failed its health
+/// check. Maps to `Reason::ReducedRedundancy` like an unreachable node.
+///
+/// The primary's `pg_stat_replication` does not excuse this one: a node whose
+/// own queries fail is in a state the primary's row cannot vouch for.
+pub(super) fn check_health_check_failed(node: &AnalyzedNode, verdict: &mut Verdict) {
+    if !matches!(node.role, Role::UnknownReplica) {
+        return;
+    }
+    verdict.push_node_verdict(
+        node.node_name.clone(),
+        NodeVerdict::HealthCheckFailed {
+            cause: node.errors.first().copied(),
+        },
+    );
+}
+
 fn primary_sees_streaming(primary: &AnalyzedNode, node: &AnalyzedNode) -> bool {
     let Role::Primary { health } = &primary.role else {
         return false;
@@ -1153,5 +1170,76 @@ mod tests {
                 },
             )]
         );
+    }
+
+    #[test]
+    fn check_health_check_failed_fires_for_unknown_replica_with_cause() {
+        let mut node = make_node(
+            3,
+            "dev-pg-app001-db003.sto3.example.com",
+            Role::UnknownReplica,
+        );
+        node.errors = vec![DbErrorKind::InvalidResponse];
+        let mut verdict = Verdict::default();
+
+        check_health_check_failed(&node, &mut verdict);
+
+        assert_eq!(
+            verdict.node_verdicts,
+            vec![(
+                node.node_name.clone(),
+                NodeVerdict::HealthCheckFailed {
+                    cause: Some(DbErrorKind::InvalidResponse)
+                },
+            )]
+        );
+    }
+
+    #[test]
+    fn check_health_check_failed_fires_without_recorded_cause() {
+        let node = make_node(
+            3,
+            "dev-pg-app001-db003.sto3.example.com",
+            Role::UnknownReplica,
+        );
+        let mut verdict = Verdict::default();
+
+        check_health_check_failed(&node, &mut verdict);
+
+        assert!(has_verdict(
+            &verdict,
+            &NodeVerdict::HealthCheckFailed { cause: None }
+        ));
+    }
+
+    #[test]
+    fn check_health_check_failed_silent_for_other_roles() {
+        let nodes = [
+            make_node(1, "dev-pg-app001-db001.sto1.example.com", Role::Unknown),
+            primary_node(make_primary_health(0, None)),
+            streaming_replica(2, "dev-pg-app001-db002.sto2.example.com"),
+        ];
+        let mut verdict = Verdict::default();
+
+        for node in &nodes {
+            check_health_check_failed(node, &mut verdict);
+        }
+
+        assert!(verdict.node_verdicts.is_empty());
+    }
+
+    #[test]
+    fn check_unreachable_silent_for_unknown_replica() {
+        let node = make_node(
+            3,
+            "dev-pg-app001-db003.sto3.example.com",
+            Role::UnknownReplica,
+        );
+        let primary = primary_node(make_primary_health(0, None));
+        let mut verdict = Verdict::default();
+
+        check_unreachable(&node, &primary, &mut verdict);
+
+        assert!(verdict.node_verdicts.is_empty());
     }
 }

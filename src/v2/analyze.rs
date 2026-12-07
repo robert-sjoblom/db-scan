@@ -11,10 +11,11 @@ use crate::{
         analyze::{
             checks::{
                 check_archive, check_chained_replication, check_disk_errors, check_failover,
-                check_lag, check_quorum, check_streaming, check_sync_commit, check_unreachable,
-                check_writes_blocked, check_writes_unprotected,
+                check_health_check_failed, check_lag, check_quorum, check_streaming,
+                check_sync_commit, check_unreachable, check_writes_blocked,
+                check_writes_unprotected,
             },
-            split_brain::resolve_split_brain,
+            split_brain::{resolve_split_brain, resolve_without_primary_health},
         },
         cluster::Cluster,
         scan::{AnalyzedNode, Role},
@@ -96,6 +97,7 @@ pub enum ClusterHealth {
     ///
     /// - The monitoring tool cannot connect to any nodes.
     /// - Unexpected cluster topology.
+    /// - The only primary answered but its health check failed.
     Unknown {
         cluster: AnalyzedCluster,
         reachable_nodes: usize,
@@ -119,14 +121,18 @@ impl ClusterHealth {
 #[cfg_attr(test, derive(strum::EnumIter))]
 pub enum Reason {
     // Declaration order = ascending severity; classify picks the worst via
-    // `max()`. Unknown reasons fire only when no nodes are reachable or the
-    // topology is unrecognized, so they never coexist with the tiers below.
+    // `max()`. Unknown reasons fire only when no nodes are reachable, the
+    // topology is unrecognized or the only primary could not be read, so they
+    // never coexist with the tiers below.
 
     // Unknown reasons
     /// Cannot connect to any nodes in the cluster.
     NoNodesReachable,
     /// Cluster has unexpected topology (e.g., more than 3 nodes).
     UnexpectedTopology,
+    /// The only node reporting `pg_is_in_recovery()` = false failed its health
+    /// check, so nothing is known about the primary beyond its existence.
+    PrimaryHealthCheckFailed,
 
     // Degraded reasons (least -> most severe within the tier).
     /// I/O or block-device errors found in dmesg.
@@ -142,7 +148,8 @@ pub enum Reason {
     /// (`last_failed_time > last_archived_time`). WAL is retained until the
     /// next successful push, so durability isn't yet lost.
     ArchiveLagging,
-    /// One or more nodes are unreachable; pg-level reduced-redundancy state
+    /// One or more nodes are unreachable or answered and then failed their
+    /// health check; pg-level reduced-redundancy state
     /// outranks lower Degraded findings so it surfaces as the headline reason.
     ReducedRedundancy,
 
@@ -254,6 +261,12 @@ pub enum NodeVerdict {
     Unreachable {
         cause: Option<DbErrorKind>,
     },
+    /// Node accepted the connection and answered `pg_is_in_recovery()`, then
+    /// failed its health check `(Role::UnknownReplica)`. Its replication state
+    /// is unverified, so it counts against redundancy like an unreachable node.
+    HealthCheckFailed {
+        cause: Option<DbErrorKind>,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize)]
@@ -263,7 +276,15 @@ pub enum ClusterVerdict {
     WritesUnprotected,
     NoPrimary,
     NoNodesReachable,
-    UnexpectedTopology { replica_count: usize },
+    UnexpectedTopology {
+        replica_count: usize,
+    },
+    /// Exactly one node reports itself as primary and its health check failed
+    /// `(Role::UnknownPrimary)`.
+    PrimaryHealthCheckFailed {
+        node: NodeName,
+        cause: Option<DbErrorKind>,
+    },
 }
 
 /// Async task that analyzes clusters and sends results through a channel.
@@ -304,23 +325,45 @@ fn analyze(cluster: Cluster) -> AnalyzedCluster {
 
     let primaries: Vec<_> = cluster.primaries().collect();
     let replicas: Vec<_> = cluster.replicas().collect();
+    // Nodes that reported `pg_is_in_recovery()` = false and then failed their
+    // health check. They are primaries all the same, so they count towards
+    // split brain even though `primaries` (nodes with health data) omits them.
+    let unknown_primaries: Vec<_> = cluster
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.role, Role::UnknownPrimary))
+        .collect();
 
-    // No reachable nodes (all Role::Unknown or empty cluster) - Unknown state.
-    if primaries.is_empty() && replicas.is_empty() {
+    if cluster
+        .nodes()
+        .iter()
+        .all(|n| matches!(n.role, Role::Unknown))
+    {
         verdict.cluster_verdict = Some(ClusterVerdict::NoNodesReachable);
         return AnalyzedCluster { cluster, verdict };
     }
 
-    // Replicas reachable but no primary - Critical.
-    if primaries.is_empty() {
-        verdict.cluster_verdict = Some(ClusterVerdict::NoPrimary);
+    // Multiple primaries - Critical (split brain)
+    if primaries.len() + unknown_primaries.len() > 1 {
+        let split_brain_info = if unknown_primaries.is_empty() {
+            resolve_split_brain(&primaries, &replicas)
+        } else {
+            resolve_without_primary_health(&primaries, &unknown_primaries)
+        };
+        verdict.cluster_verdict = Some(ClusterVerdict::SplitBrain(split_brain_info));
         return AnalyzedCluster { cluster, verdict };
     }
 
-    // Multiple primaries - Critical (split brain)
-    if primaries.len() > 1 {
-        let split_brain_info = resolve_split_brain(&primaries, &replicas);
-        verdict.cluster_verdict = Some(ClusterVerdict::SplitBrain(split_brain_info));
+    if primaries.is_empty() {
+        verdict.cluster_verdict = Some(match unknown_primaries.first() {
+            // The primary exists but could not be read - Unknown.
+            Some(node) => ClusterVerdict::PrimaryHealthCheckFailed {
+                node: node.node_name.clone(),
+                cause: node.errors.first().copied(),
+            },
+            // Nodes answered but none is a primary - Critical.
+            None => ClusterVerdict::NoPrimary,
+        });
         return AnalyzedCluster { cluster, verdict };
     }
 
@@ -347,6 +390,7 @@ fn analyze(cluster: Cluster) -> AnalyzedCluster {
         check_disk_errors(node, &mut verdict);
         check_streaming(node, &mut verdict);
         check_unreachable(node, primary, &mut verdict);
+        check_health_check_failed(node, &mut verdict);
     }
 
     AnalyzedCluster { cluster, verdict }
@@ -1766,6 +1810,440 @@ mod cluster_state_tests {
         assert!(
             matches!(&health, ClusterHealth::Healthy { .. }),
             "expected Healthy (failed disk check ignored), got {health:?}"
+        );
+    }
+
+    const DB001: &str = "dev-pg-app001-db001.sto1.example.com";
+    const DB002: &str = "dev-pg-app001-db002.sto2.example.com";
+    const DB003: &str = "dev-pg-app001-db003.sto3.example.com";
+
+    /// A node that answered `pg_is_in_recovery()` and then failed its health query.
+    fn make_failed_node(id: u32, name: &str, role: Role, cause: DbErrorKind) -> AnalyzedNode {
+        let mut node = make_node(id, name, role);
+        node.errors = vec![cause];
+        node
+    }
+
+    fn healthy_primary(id: u32, name: &str, replication_count: usize) -> AnalyzedNode {
+        make_node(
+            id,
+            name,
+            Role::Primary {
+                health: Box::new(make_primary_health(replication_count, None)),
+            },
+        )
+    }
+
+    fn healthy_replica(id: u32, name: &str) -> AnalyzedNode {
+        make_node(
+            id,
+            name,
+            Role::Replica {
+                health: Box::new(make_replica_health()),
+            },
+        )
+    }
+
+    fn split_brain_info(health: &ClusterHealth) -> &SplitBrainInfo {
+        let ClusterHealth::Critical {
+            cluster,
+            reason: Reason::SplitBrain,
+        } = health
+        else {
+            panic!("expected Critical SplitBrain, got {health:?}");
+        };
+        let Some(ClusterVerdict::SplitBrain(info)) = cluster.verdict.cluster_verdict() else {
+            panic!("expected a SplitBrain cluster verdict, got {health:?}");
+        };
+        info
+    }
+
+    #[test]
+    fn unknown_primary_beside_healthy_primary_is_refused_split_brain() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 1),
+            make_failed_node(2, DB002, Role::UnknownPrimary, DbErrorKind::QueryFailed),
+            healthy_replica(3, DB003),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &SplitBrainInfo {
+                true_primary: DB001.to_owned(),
+                stale_primaries: vec![DB002.to_owned()],
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings: vec![SplitBrainFinding::PrimaryHealthUnavailable {
+                    node: DB002.to_owned(),
+                    cause: Some(DbErrorKind::QueryFailed),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_primary_beside_two_healthy_primaries_is_refused_split_brain() {
+        let cluster = make_cluster(vec![
+            make_failed_node(3, DB003, Role::UnknownPrimary, DbErrorKind::InvalidResponse),
+            healthy_primary(2, DB002, 0),
+            healthy_primary(1, DB001, 0),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &SplitBrainInfo {
+                true_primary: DB001.to_owned(),
+                stale_primaries: vec![DB002.to_owned(), DB003.to_owned()],
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings: vec![SplitBrainFinding::PrimaryHealthUnavailable {
+                    node: DB003.to_owned(),
+                    cause: Some(DbErrorKind::InvalidResponse),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn two_unknown_primaries_are_refused_split_brain_naming_both() {
+        let cluster = make_cluster(vec![
+            make_failed_node(2, DB002, Role::UnknownPrimary, DbErrorKind::QueryFailed),
+            make_failed_node(1, DB001, Role::UnknownPrimary, DbErrorKind::InvalidResponse),
+            make_failed_node(3, DB003, Role::UnknownReplica, DbErrorKind::QueryFailed),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            split_brain_info(&actual),
+            &SplitBrainInfo {
+                true_primary: DB001.to_owned(),
+                stale_primaries: vec![DB002.to_owned()],
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings: vec![
+                    SplitBrainFinding::PrimaryHealthUnavailable {
+                        node: DB001.to_owned(),
+                        cause: Some(DbErrorKind::InvalidResponse),
+                    },
+                    SplitBrainFinding::PrimaryHealthUnavailable {
+                        node: DB002.to_owned(),
+                        cause: Some(DbErrorKind::QueryFailed),
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn two_healthy_primaries_resolve_through_the_resolver_unchanged() {
+        let db001 = healthy_primary(1, DB001, 0);
+        let db002 = healthy_primary(2, DB002, 0);
+        let db003 = healthy_replica(3, DB003);
+        let expected = resolve_split_brain(&[&db001, &db002], &[&db003]);
+        let cluster = make_cluster(vec![db001.clone(), db002.clone(), db003.clone()]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(split_brain_info(&actual), &expected);
+    }
+
+    #[test]
+    fn two_healthy_primaries_with_a_follower_resolve_through_the_resolver_unchanged() {
+        let db001 = healthy_primary(1, DB001, 0);
+        let db002 = make_node(
+            2,
+            DB002,
+            Role::Primary {
+                health: Box::new(
+                    PrimaryHealthBuilder::new()
+                        .with_followers(&["dev_pg_app001_db003"])
+                        .with_synchronous_standby_names(
+                            "ANY 1 ( dev_pg_app001_db001, dev_pg_app001_db003 )",
+                        )
+                        .build(),
+                ),
+            },
+        );
+        let db003 = make_node(
+            3,
+            DB003,
+            Role::Replica {
+                health: Box::new(
+                    ReplicaHealthBuilder::new()
+                        .with_sender_host(&db002.ip_address.to_string())
+                        .build(),
+                ),
+            },
+        );
+        let expected = resolve_split_brain(&[&db001, &db002], &[&db003]);
+        let cluster = make_cluster(vec![db001.clone(), db002.clone(), db003.clone()]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            expected.resolution,
+            SplitBrainResolution::ReplicaFollowing {
+                replicas_following_true: vec![DB003.to_owned()],
+            }
+        );
+        assert_eq!(split_brain_info(&actual), &expected);
+    }
+
+    #[test]
+    fn unknown_replica_in_otherwise_healthy_cluster_is_degraded() {
+        // The primary lists both followers as streaming, so the verdict also
+        // shows that the primary's view does not excuse a failed health check.
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 2),
+            healthy_replica(2, DB002),
+            make_failed_node(3, DB003, Role::UnknownReplica, DbErrorKind::InvalidResponse),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        let ClusterHealth::Degraded {
+            cluster,
+            reason: Reason::ReducedRedundancy,
+            ..
+        } = &actual
+        else {
+            panic!("expected Degraded ReducedRedundancy, got {actual:?}");
+        };
+        assert_eq!(
+            cluster.verdict.node_verdicts(),
+            &[(
+                DB003.to_owned(),
+                NodeVerdict::HealthCheckFailed {
+                    cause: Some(DbErrorKind::InvalidResponse)
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn lone_unknown_primary_with_replicas_is_primary_health_check_failed() {
+        let cluster = make_cluster(vec![
+            make_failed_node(1, DB001, Role::UnknownPrimary, DbErrorKind::QueryFailed),
+            healthy_replica(2, DB002),
+            healthy_replica(3, DB003),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        let ClusterHealth::Unknown {
+            cluster,
+            reachable_nodes: 3,
+            reason: Reason::PrimaryHealthCheckFailed,
+        } = &actual
+        else {
+            panic!("expected Unknown PrimaryHealthCheckFailed with 3 reachable, got {actual:?}");
+        };
+        assert_eq!(
+            cluster.verdict.cluster_verdict(),
+            Some(&ClusterVerdict::PrimaryHealthCheckFailed {
+                node: DB001.to_owned(),
+                cause: Some(DbErrorKind::QueryFailed),
+            })
+        );
+    }
+
+    #[test]
+    fn all_nodes_failing_health_checks_count_as_reachable() {
+        let cluster = make_cluster(vec![
+            make_failed_node(1, DB001, Role::UnknownPrimary, DbErrorKind::QueryFailed),
+            make_failed_node(2, DB002, Role::UnknownReplica, DbErrorKind::QueryFailed),
+            make_failed_node(3, DB003, Role::UnknownReplica, DbErrorKind::QueryFailed),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Unknown {
+                    reachable_nodes: 3,
+                    reason: Reason::PrimaryHealthCheckFailed,
+                    ..
+                }
+            ),
+            "expected Unknown PrimaryHealthCheckFailed with 3 reachable, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn lone_unknown_primary_beside_unreachable_nodes_counts_one_reachable() {
+        let cluster = make_cluster(vec![
+            make_failed_node(1, DB001, Role::UnknownPrimary, DbErrorKind::QueryFailed),
+            make_node(2, DB002, Role::Unknown),
+            make_node(3, DB003, Role::Unknown),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Unknown {
+                    reachable_nodes: 1,
+                    reason: Reason::PrimaryHealthCheckFailed,
+                    ..
+                }
+            ),
+            "expected Unknown PrimaryHealthCheckFailed with 1 reachable, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn only_unknown_replicas_is_no_primary() {
+        let cluster = make_cluster(vec![
+            make_failed_node(1, DB001, Role::UnknownReplica, DbErrorKind::QueryFailed),
+            make_failed_node(2, DB002, Role::UnknownReplica, DbErrorKind::QueryFailed),
+            make_node(3, DB003, Role::Unknown),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Critical {
+                    reason: Reason::NoPrimary,
+                    ..
+                }
+            ),
+            "expected Critical NoPrimary, got {actual:?}"
+        );
+    }
+
+    fn unknown_primary(id: u32, name: &str) -> AnalyzedNode {
+        make_failed_node(id, name, Role::UnknownPrimary, DbErrorKind::QueryFailed)
+    }
+
+    fn unknown_replica(id: u32, name: &str) -> AnalyzedNode {
+        make_failed_node(id, name, Role::UnknownReplica, DbErrorKind::QueryFailed)
+    }
+
+    const DB004: &str = "dev-pg-app001-db004.sto1.example.com";
+
+    fn refused_split_brain_candidates(health: &ClusterHealth) -> Vec<&str> {
+        let info = split_brain_info(health);
+        assert_eq!(info.confidence, Confidence::Refuse);
+        std::iter::once(&info.true_primary)
+            .chain(&info.stale_primaries)
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn two_nodes_primary_and_unknown_primary_is_refused_split_brain() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 0),
+            unknown_primary(2, DB002),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(refused_split_brain_candidates(&actual), vec![DB001, DB002]);
+    }
+
+    #[test]
+    fn two_nodes_unknown_primary_and_replica_is_primary_health_check_failed() {
+        let cluster = make_cluster(vec![unknown_primary(1, DB001), healthy_replica(2, DB002)]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Unknown {
+                    reachable_nodes: 2,
+                    reason: Reason::PrimaryHealthCheckFailed,
+                    ..
+                }
+            ),
+            "expected Unknown PrimaryHealthCheckFailed with 2 reachable, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn single_unknown_replica_is_no_primary() {
+        let cluster = make_cluster(vec![unknown_replica(1, DB001)]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Critical {
+                    reason: Reason::NoPrimary,
+                    ..
+                }
+            ),
+            "expected Critical NoPrimary, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn four_nodes_primary_and_three_unknown_primaries_is_refused_split_brain() {
+        let cluster = make_cluster(vec![
+            healthy_primary(1, DB001, 0),
+            unknown_primary(2, DB002),
+            unknown_primary(3, DB003),
+            unknown_primary(4, DB004),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert_eq!(
+            refused_split_brain_candidates(&actual),
+            vec![DB001, DB002, DB003, DB004]
+        );
+        assert_eq!(split_brain_info(&actual).findings.len(), 3);
+    }
+
+    #[test]
+    fn four_nodes_unknown_primary_and_three_replicas_is_primary_health_check_failed() {
+        let cluster = make_cluster(vec![
+            unknown_primary(1, DB001),
+            healthy_replica(2, DB002),
+            healthy_replica(3, DB003),
+            healthy_replica(4, DB004),
+        ]);
+
+        let actual = classify::classify(analyze(cluster));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Unknown {
+                    reachable_nodes: 4,
+                    reason: Reason::PrimaryHealthCheckFailed,
+                    ..
+                }
+            ),
+            "expected Unknown PrimaryHealthCheckFailed with 4 reachable, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn empty_cluster_is_no_nodes_reachable() {
+        let actual = classify::classify(analyze(make_cluster(vec![])));
+
+        assert!(
+            matches!(
+                &actual,
+                ClusterHealth::Unknown {
+                    reachable_nodes: 0,
+                    reason: Reason::NoNodesReachable,
+                    ..
+                }
+            ),
+            "expected Unknown NoNodesReachable with 0 reachable, got {actual:?}"
         );
     }
 }

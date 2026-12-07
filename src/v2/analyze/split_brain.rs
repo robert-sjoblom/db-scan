@@ -2,12 +2,15 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::v2::{
-    analyze::{
-        NodeName, get_timeline,
-        sync_standby_names::{Quorum, parse},
+use crate::{
+    errors::DbErrorKind,
+    v2::{
+        analyze::{
+            NodeName, get_timeline,
+            sync_standby_names::{Quorum, parse},
+        },
+        scan::{AnalyzedNode, Role, health_check_primary::ReplicationState},
     },
-    scan::{AnalyzedNode, Role, health_check_primary::ReplicationState},
 };
 
 const WEAKENED_SYNCHRONOUS_COMMIT: [&str; 4] = ["local", "off", "remote_write", ""];
@@ -46,7 +49,8 @@ pub enum SplitBrainResolution {
         replicas_following_true: Vec<NodeName>,
         fork_lsn: Option<String>,
     },
-    /// Cannot determine true primary - timelines equal, no replica evidence.
+    /// Cannot determine true primary - timelines equal with no replica evidence,
+    /// or a candidate primary's health check failed.
     Indeterminate,
 }
 
@@ -117,6 +121,12 @@ pub enum SplitBrainFinding {
         replica_flushed_lsn: String,
         fork_tli: i32,
         fork_lsn: String,
+    },
+    /// A candidate primary answered `pg_is_in_recovery()` = false and then failed
+    /// its health check, so its timeline, followers and sync settings are unread.
+    PrimaryHealthUnavailable {
+        node: NodeName,
+        cause: Option<DbErrorKind>,
     },
 }
 
@@ -209,6 +219,54 @@ pub(super) fn resolve_split_brain(
     findings.extend(emit_quorum_findings(primaries, &replicas_following));
 
     determine_true_primary(&timeline_info, &replicas_following, &findings)
+}
+
+/// Split brain where at least one candidate primary failed its health check.
+///
+/// Timelines, followers and sync settings of such a candidate are unread, so
+/// comparing the remaining candidates could crown the wrong node. The result is
+/// always `Indeterminate` with one `PrimaryHealthUnavailable` finding per unread
+/// candidate. `true_primary` is the first candidate by name, the same tiebreak
+/// the equal-timeline path uses, and carries no evidence.
+pub(super) fn resolve_without_primary_health(
+    primaries: &[&AnalyzedNode],
+    unknown_primaries: &[&AnalyzedNode],
+) -> SplitBrainInfo {
+    assert!(
+        !unknown_primaries.is_empty() && primaries.len() + unknown_primaries.len() >= 2,
+        "resolve_without_primary_health requires at least 2 candidates, one without health data"
+    );
+
+    let by_name = |a: &&AnalyzedNode, b: &&AnalyzedNode| a.node_name.cmp(&b.node_name);
+
+    let mut candidates: Vec<&AnalyzedNode> = primaries
+        .iter()
+        .chain(unknown_primaries.iter())
+        .copied()
+        .collect();
+    candidates.sort_by(by_name);
+
+    let mut unread = unknown_primaries.to_vec();
+    unread.sort_by(by_name);
+    let findings: Vec<SplitBrainFinding> = unread
+        .iter()
+        .map(|n| SplitBrainFinding::PrimaryHealthUnavailable {
+            node: n.node_name.clone(),
+            cause: n.errors.first().copied(),
+        })
+        .collect();
+
+    SplitBrainInfo {
+        true_primary: candidates[0].node_name.clone(),
+        stale_primaries: candidates
+            .iter()
+            .skip(1)
+            .map(|n| n.node_name.clone())
+            .collect(),
+        resolution: SplitBrainResolution::Indeterminate,
+        confidence: Confidence::Refuse,
+        findings,
+    }
 }
 
 /// Extract and categorize timeline information from primary nodes.
@@ -435,7 +493,8 @@ fn determine_confidence_level(finding: &SplitBrainFinding, true_primary: &str) -
         SplitBrainFinding::SystemIdentifierMismatch { .. }
         | SplitBrainFinding::SynchronousCommitWeakened { .. }
         | SplitBrainFinding::SyncQuorumDisabled { .. }
-        | SplitBrainFinding::DivergentReplicaWal { .. } => Confidence::Refuse,
+        | SplitBrainFinding::DivergentReplicaWal { .. }
+        | SplitBrainFinding::PrimaryHealthUnavailable { .. } => Confidence::Refuse,
         // A quorum-blocked primary cannot have ack'd writes. When it's a stale
         // primary, that's the proof behind the resolution -- benign. When it's
         // the primary we elected, we're keeping one that can't currently ack:
@@ -890,6 +949,11 @@ mod tests {
         "db001",
         Confidence::BestEffort
     )]
+    #[case::primary_health_unavailable(
+        SplitBrainFinding::PrimaryHealthUnavailable { node: "db002".to_owned(), cause: None },
+        "db001",
+        Confidence::Refuse
+    )]
     fn finding_to_confidence(
         #[case] input: SplitBrainFinding,
         #[case] true_primary: &str,
@@ -1310,6 +1374,36 @@ mod tests {
         assert_eq!(forward.true_primary, "db001");
         assert_eq!(reversed.true_primary, "db001");
         assert_eq!(reversed.stale_primaries, vec!["db002".to_owned()]);
+    }
+
+    #[test]
+    fn missing_primary_health_pick_is_stable_across_input_order() {
+        let db1 = primary(1, "db001", IP_DB1, 11);
+        let db3 = primary(3, "db003", IP_DB3, 12);
+        let mut db2 = NodeBuilder::new("db002")
+            .with_id(2)
+            .build_with_role(Role::UnknownPrimary);
+        db2.errors = vec![DbErrorKind::QueryFailed];
+
+        let forward = resolve_without_primary_health(&[&db1, &db3], &[&db2]);
+        let reversed = resolve_without_primary_health(&[&db3, &db1], &[&db2]);
+
+        assert_eq!(forward, reversed);
+        assert_eq!(
+            forward,
+            SplitBrainInfo {
+                // Name order, the same tiebreak the equal-timeline path uses:
+                // db003's higher timeline must not win while db002 is unread.
+                true_primary: "db001".to_owned(),
+                stale_primaries: vec!["db002".to_owned(), "db003".to_owned()],
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings: vec![SplitBrainFinding::PrimaryHealthUnavailable {
+                    node: "db002".to_owned(),
+                    cause: Some(DbErrorKind::QueryFailed),
+                }],
+            }
+        );
     }
 
     #[test]
