@@ -74,7 +74,21 @@ fn pg_cfg(node: &Node, args: &DbScanConfig, requires_cert: bool) -> Config {
             .password(&args.default_pass);
     }
 
+    cfg.options(format!(
+        "-c statement_timeout={}",
+        statement_timeout(args.node_timeout).as_millis()
+    ));
+
     cfg
+}
+
+/// Two thirds of the node deadline, so the server cancels a blocked statement
+/// and the node gets a classified query error while the remaining third covers
+/// connect, TLS, authentication and the role check. A backend stuck in
+/// uninterruptible I/O never acts on the cancel; the client-side deadline
+/// covers that case.
+fn statement_timeout(node_timeout: Duration) -> Duration {
+    node_timeout * 2 / 3
 }
 
 #[instrument(skip_all, level = "TRACE")]
@@ -172,5 +186,23 @@ impl ServerCertVerifier for NoCertVerification {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::default(30, 20_000)]
+    #[case::minimum(1, 666)]
+    fn statement_timeout_is_two_thirds_of_the_node_timeout(
+        #[case] node_timeout_secs: u64,
+        #[case] expected_ms: u128,
+    ) {
+        assert_eq!(
+            statement_timeout(Duration::from_secs(node_timeout_secs)).as_millis(),
+            expected_ms
+        );
     }
 }

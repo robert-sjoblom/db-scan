@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 pub enum DbErrorKind {
     ConnectionRefused,
     ConnectionTimeout,
+    /// The connection was established and the role check or health check then
+    /// ran past the node deadline or the server-side statement timeout.
+    ScanTimeout,
     HostUnreachable,
     AuthenticationFailed,
     TlsHandshakeFailed,
@@ -23,6 +26,7 @@ impl std::fmt::Display for DbErrorKind {
         let s = match *self {
             DbErrorKind::ConnectionRefused => "connection refused",
             DbErrorKind::ConnectionTimeout => "connection timeout",
+            DbErrorKind::ScanTimeout => "scan timed out",
             DbErrorKind::HostUnreachable => "host unreachable",
             DbErrorKind::AuthenticationFailed => "authentication failed",
             DbErrorKind::TlsHandshakeFailed => "TLS handshake failed",
@@ -80,6 +84,8 @@ fn classify_db_error(code: &str, message: &str) -> DbErrorKind {
         "42501" => DbErrorKind::InsufficientPrivileges,
         "42601" => DbErrorKind::QuerySyntaxError,
         "57P03" => classify_cannot_connect_now(message),
+        // 57014 is also raised for user and administrator cancels.
+        "57014" if message.contains("statement timeout") => DbErrorKind::ScanTimeout,
         _ => DbErrorKind::QueryFailed,
     }
 }
@@ -169,6 +175,19 @@ mod tests {
         };
 
         assert_eq!(classify_postgres(&err), DbErrorKind::ConnectionRefused);
+    }
+
+    #[rstest::rstest]
+    #[case::statement_timeout(
+        "canceling statement due to statement timeout",
+        DbErrorKind::ScanTimeout
+    )]
+    #[case::user_request("canceling statement due to user request", DbErrorKind::QueryFailed)]
+    fn query_cancel_is_a_scan_timeout_only_for_statement_timeout(
+        #[case] message: &str,
+        #[case] expected: DbErrorKind,
+    ) {
+        assert_eq!(classify_db_error("57014", message), expected);
     }
 
     #[rstest::rstest]

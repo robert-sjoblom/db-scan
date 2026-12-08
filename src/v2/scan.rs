@@ -1,4 +1,4 @@
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -7,6 +7,7 @@ use tokio::{
         mpsc::{UnboundedReceiver, UnboundedSender},
     },
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_postgres::Client;
 use tracing::{Instrument as _, instrument};
@@ -69,7 +70,8 @@ async fn scan(node: Node, tx: UnboundedSender<AnalyzedNode>) {
 
     // The task boundary turns a panic anywhere in the query path into a `JoinError`,
     // so the node is still reported and its cluster can complete.
-    let examination = tokio::spawn(examine(Arc::clone(&node)).in_current_span());
+    let examination =
+        tokio::spawn(examine(Arc::clone(&node), config.node_timeout).in_current_span());
 
     report(&node, examination, disk_check_handle, &tx).await;
 }
@@ -93,79 +95,184 @@ async fn report(
 
 /// Connects to the node and runs the role-specific health check. Every outcome,
 /// failures included, is the returned record; `disk_check` is left for the caller.
-async fn examine(node: Arc<Node>) -> AnalyzedNode {
-    // Retry connection up to 3 times (initial attempt + 2 retries)
-    let mut last_error = None;
-    let (client, conn) = 'retry: {
-        for attempt in 1..=3 {
-            match db::connect(&node).await {
-                Ok((client, conn)) => {
-                    if attempt > 1 {
-                        tracing::info!(
-                            node_name = %node.name,
-                            attempt = attempt,
-                            max_attempts = 3,
-                            "successfully connected after retry"
-                        );
-                    }
-                    break 'retry (client, conn);
-                }
-                Err(e) => {
-                    if attempt < 3 {
-                        tracing::warn!(
-                            node_name = %node.name,
-                            attempt = attempt,
-                            max_attempts = 3,
-                            error = ?e,
-                            "connection attempt failed, retrying"
-                        );
-                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                    } else {
-                        tracing::error!(
-                            node_name = %node.name,
-                            attempt = attempt,
-                            max_attempts = 3,
-                            error = ?e,
-                            "connection failed after all retries"
-                        );
-                    }
-                    last_error = Some(e);
-                }
-            }
-        }
+///
+/// `timeout` spans the whole examination and starts here, after the node got its
+/// concurrency permit.
+async fn examine(node: Arc<Node>, timeout: Duration) -> AnalyzedNode {
+    examine_with(&Postgres, &node, Instant::now() + timeout).await
+}
 
-        // If we get here, all retries failed
-        let err = last_error.unwrap();
-        return AnalyzedNode::failed(&node, Role::Unknown, errors::extract_kind(&err));
+/// The steps of an examination, split out so the deadline handling around them
+/// can be exercised without a server.
+trait Examination {
+    type Session;
+
+    /// Returns the session and the task driving its connection.
+    async fn connect(&self, node: &Node) -> anyhow::Result<(Self::Session, JoinHandle<()>)>;
+    async fn is_primary(&self, session: &Self::Session) -> anyhow::Result<bool>;
+    async fn check_primary(&self, session: &Self::Session, node: &Node) -> AnalyzedNode;
+    async fn check_replica(&self, session: &Self::Session, node: &Node) -> AnalyzedNode;
+}
+
+/// Runs every step against one shared `deadline`. A step that outlives it is
+/// dropped, and the record keeps whatever role was established by then.
+async fn examine_with<E: Examination>(
+    examination: &E,
+    node: &Node,
+    deadline: Instant,
+) -> AnalyzedNode {
+    let Some(connected) = within(deadline, examination.connect(node)).await else {
+        return timed_out(node, Role::Unknown, DbErrorKind::ConnectionTimeout);
     };
-
-    // The driver only logs. When it ends, tokio-postgres fails the in-flight query
-    // and every later one with a closed error, so the query path below reports the node.
-    let conn_node = Arc::clone(&node);
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::error!(
-                node_name = %conn_node.name,
-                error = ?e,
-                kind = ?errors::classify_postgres(&e),
-                "postgres connection closed with error",
-            );
+    let (session, driver) = match connected {
+        Ok(connection) => connection,
+        Err(err) => {
+            return AnalyzedNode::failed(node, Role::Unknown, errors::extract_kind(&err));
         }
-    });
+    };
+    let driver = AbortOnDrop::new(driver);
 
-    let primary = match is_primary(&client).await {
-        Ok(r) => r,
+    let Some(role) = within(deadline, examination.is_primary(&session)).await else {
+        return timed_out(node, Role::Unknown, DbErrorKind::ScanTimeout);
+    };
+    let checked = match role {
+        Ok(true) => within(deadline, examination.check_primary(&session, node))
+            .await
+            .ok_or(Role::UnknownPrimary),
+        Ok(false) => within(deadline, examination.check_replica(&session, node))
+            .await
+            .ok_or(Role::UnknownReplica),
         Err(err) => {
             tracing::error!(node_name = %node.name, error = ?err, "is_primary check failed");
-            return AnalyzedNode::failed(&node, Role::Unknown, errors::extract_kind(&err));
+            Ok(AnalyzedNode::failed(
+                node,
+                Role::Unknown,
+                errors::extract_kind(&err),
+            ))
         }
     };
 
-    if primary {
-        health_check_primary::check(&client, &node).await
-    } else {
-        health_check_replica::check(&client, &node).await
+    match checked {
+        Ok(analyzed) => {
+            // Left running, the driver sends Terminate once the session drops.
+            driver.disarm();
+            analyzed
+        }
+        Err(role) => timed_out(node, role, DbErrorKind::ScanTimeout),
     }
+}
+
+struct Postgres;
+
+impl Examination for Postgres {
+    type Session = Client;
+
+    async fn connect(&self, node: &Node) -> anyhow::Result<(Client, JoinHandle<()>)> {
+        let (client, conn) = connect_with_retries(node).await?;
+
+        // The driver only logs. When it ends, tokio-postgres fails the in-flight query
+        // and every later one with a closed error, so the query path reports the node.
+        let node_name = node.name.clone();
+        let driver = tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::error!(
+                    node_name = %node_name,
+                    error = ?e,
+                    kind = ?errors::classify_postgres(&e),
+                    "postgres connection closed with error",
+                );
+            }
+        });
+
+        Ok((client, driver))
+    }
+
+    async fn is_primary(&self, session: &Client) -> anyhow::Result<bool> {
+        is_primary(session).await
+    }
+
+    async fn check_primary(&self, session: &Client, node: &Node) -> AnalyzedNode {
+        health_check_primary::check(session, node).await
+    }
+
+    async fn check_replica(&self, session: &Client, node: &Node) -> AnalyzedNode {
+        health_check_replica::check(session, node).await
+    }
+}
+
+/// Runs `phase` until `deadline`; on expiry `phase` is dropped and `None` returned.
+async fn within<F: Future>(deadline: Instant, phase: F) -> Option<F::Output> {
+    tokio::time::timeout_at(deadline, phase).await.ok()
+}
+
+fn timed_out(node: &Node, role: Role, kind: DbErrorKind) -> AnalyzedNode {
+    tracing::error!(node_name = %node.name, %kind, "node examination exceeded its deadline");
+    AnalyzedNode::failed(node, role, kind)
+}
+
+/// Aborts the task when dropped, so a connection driver cannot outlive an
+/// examination that was cut short.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(task: JoinHandle<()>) -> Self {
+        Self(Some(task))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+async fn connect_with_retries(node: &Node) -> anyhow::Result<(Client, db::PgConnection)> {
+    // Retry connection up to 3 times (initial attempt + 2 retries)
+    let mut last_error = None;
+    for attempt in 1..=3 {
+        match db::connect(node).await {
+            Ok(connection) => {
+                if attempt > 1 {
+                    tracing::info!(
+                        node_name = %node.name,
+                        attempt = attempt,
+                        max_attempts = 3,
+                        "successfully connected after retry"
+                    );
+                }
+                return Ok(connection);
+            }
+            Err(e) => {
+                if attempt < 3 {
+                    tracing::warn!(
+                        node_name = %node.name,
+                        attempt = attempt,
+                        max_attempts = 3,
+                        error = ?e,
+                        "connection attempt failed, retrying"
+                    );
+                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                } else {
+                    tracing::error!(
+                        node_name = %node.name,
+                        attempt = attempt,
+                        max_attempts = 3,
+                        error = ?e,
+                        "connection failed after all retries"
+                    );
+                }
+                last_error = Some(e);
+            }
+        }
+    }
+
+    Err(last_error.unwrap())
 }
 
 async fn collect_disk_check(
@@ -416,6 +523,195 @@ mod tests {
             vec![AnalyzedNode {
                 disk_check: Some(disk_check_outcome()),
                 ..examined
+            }]
+        );
+    }
+
+    /// What a scripted step does when the examination reaches it.
+    #[derive(Clone, Copy)]
+    enum Step<T> {
+        Returns(T),
+        Stalls,
+    }
+
+    impl<T> Step<T> {
+        async fn run(self) -> T {
+            match self {
+                Step::Returns(value) => value,
+                Step::Stalls => std::future::pending().await,
+            }
+        }
+    }
+
+    struct Scripted {
+        connect: Step<()>,
+        role: Step<bool>,
+        health: Step<()>,
+        driver: std::sync::Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl Examination for Scripted {
+        type Session = ();
+
+        async fn connect(&self, _: &Node) -> anyhow::Result<((), JoinHandle<()>)> {
+            self.connect.run().await;
+            let driver = self.driver.lock().unwrap().take().expect("one connect");
+            Ok(((), driver))
+        }
+
+        async fn is_primary(&self, (): &()) -> anyhow::Result<bool> {
+            Ok(self.role.run().await)
+        }
+
+        async fn check_primary(&self, (): &(), node: &Node) -> AnalyzedNode {
+            self.health.run().await;
+            checked(node, Role::UnknownPrimary)
+        }
+
+        async fn check_replica(&self, (): &(), node: &Node) -> AnalyzedNode {
+            self.health.run().await;
+            checked(node, Role::UnknownReplica)
+        }
+    }
+
+    /// The record a health check returns by itself, told apart from a timeout by its kind.
+    fn checked(node: &Node, role: Role) -> AnalyzedNode {
+        AnalyzedNode::failed(node, role, DbErrorKind::QueryFailed)
+    }
+
+    /// Stands in for the connection driver: it runs until `stop` fires and
+    /// then reports on `finished`, so an abort shows up as a closed channel.
+    struct Driver {
+        stop: tokio::sync::oneshot::Sender<()>,
+        finished: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    impl Driver {
+        fn spawn() -> (JoinHandle<()>, Self) {
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                stopped.await.expect("stop signal");
+                finish.send(()).expect("test still listening");
+            });
+            (task, Self { stop, finished })
+        }
+
+        async fn was_aborted(self) -> bool {
+            self.finished.await.is_err()
+        }
+
+        async fn finishes_when_stopped(self) -> bool {
+            self.stop.send(()).is_ok() && self.finished.await.is_ok()
+        }
+    }
+
+    const NODE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Runs the scripted examination from a paused clock and returns its record
+    /// together with the time that passed.
+    async fn examine_scripted(
+        connect: Step<()>,
+        role: Step<bool>,
+        health: Step<()>,
+    ) -> (AnalyzedNode, Duration, Driver) {
+        let (task, driver) = Driver::spawn();
+        let scripted = Scripted {
+            connect,
+            role,
+            health,
+            driver: std::sync::Mutex::new(Some(task)),
+        };
+        let started = Instant::now();
+
+        let analyzed = examine_with(&scripted, &db001(), started + NODE_TIMEOUT).await;
+
+        (analyzed, started.elapsed(), driver)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_connect_is_unknown_node_with_connection_timeout() {
+        let (analyzed, elapsed, _) =
+            examine_scripted(Step::Stalls, Step::Returns(true), Step::Returns(())).await;
+
+        assert_eq!(
+            analyzed,
+            AnalyzedNode::failed(&db001(), Role::Unknown, DbErrorKind::ConnectionTimeout)
+        );
+        assert_eq!(elapsed, NODE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_role_check_is_unknown_node_with_scan_timeout() {
+        let (analyzed, elapsed, driver) =
+            examine_scripted(Step::Returns(()), Step::Stalls, Step::Returns(())).await;
+
+        assert_eq!(
+            analyzed,
+            AnalyzedNode::failed(&db001(), Role::Unknown, DbErrorKind::ScanTimeout)
+        );
+        assert_eq!(elapsed, NODE_TIMEOUT);
+        assert!(driver.was_aborted().await, "driver outlived the timeout");
+    }
+
+    #[rstest::rstest]
+    #[case::primary(true, Role::UnknownPrimary)]
+    #[case::replica(false, Role::UnknownReplica)]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_health_check_keeps_the_established_role(
+        #[case] primary: bool,
+        #[case] expected: Role,
+    ) {
+        let (analyzed, elapsed, driver) =
+            examine_scripted(Step::Returns(()), Step::Returns(primary), Step::Stalls).await;
+
+        assert_eq!(
+            analyzed,
+            AnalyzedNode::failed(&db001(), expected, DbErrorKind::ScanTimeout)
+        );
+        assert_eq!(elapsed, NODE_TIMEOUT);
+        assert!(driver.was_aborted().await, "driver outlived the timeout");
+    }
+
+    #[rstest::rstest]
+    #[case::primary(true, Role::UnknownPrimary)]
+    #[case::replica(false, Role::UnknownReplica)]
+    #[tokio::test(start_paused = true)]
+    async fn completed_examination_keeps_its_result_and_its_driver(
+        #[case] primary: bool,
+        #[case] expected: Role,
+    ) {
+        let (analyzed, elapsed, driver) =
+            examine_scripted(Step::Returns(()), Step::Returns(primary), Step::Returns(())).await;
+
+        assert_eq!(analyzed, checked(&db001(), expected));
+        assert_eq!(elapsed, Duration::ZERO);
+        assert!(
+            driver.finishes_when_stopped().await,
+            "driver was aborted after a completed examination"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_examination_is_reported_once() {
+        let (task, _driver) = Driver::spawn();
+        let scripted = Scripted {
+            connect: Step::Returns(()),
+            role: Step::Returns(true),
+            health: Step::Stalls,
+            driver: std::sync::Mutex::new(Some(task)),
+        };
+        let deadline = Instant::now() + NODE_TIMEOUT;
+        let examination =
+            tokio::spawn(async move { examine_with(&scripted, &db001(), deadline).await });
+
+        let records = reported_records(examination).await;
+
+        assert_eq!(
+            records,
+            vec![AnalyzedNode {
+                disk_check: Some(disk_check_outcome()),
+                ..AnalyzedNode::failed(&db001(), Role::UnknownPrimary, DbErrorKind::ScanTimeout)
             }]
         );
     }
