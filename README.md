@@ -248,6 +248,30 @@ Notes on the format:
 - `LAG` shows `-` when not applicable (no replica or no measurement), otherwise a byte count (e.g. `80MB`).
 - `DISK` is only populated when `--check-disks` is enabled.
 
+When the table would be empty, one line says why:
+
+- `All N scanned cluster(s) healthy; nothing to display.` Every scanned cluster is healthy and hidden (see `--show-healthy`).
+- `No clusters scanned.` The scan ran without any cluster to examine. The reason follows on stderr, for example `nothing scanned: no nodes matched --cluster 'prod-pg-app999'`.
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | The scan completed and every scanned cluster is Healthy |
+| 1 | The scan completed and at least one cluster is Degraded, Critical or Unknown, or no cluster was scanned |
+| 2 | Configuration error |
+| 3 | The scan could not run or failed (node list unavailable, pipeline error) |
+
+A single scan that ends with code 1 says why on stderr: `N of M scanned cluster(s) not healthy` or `nothing scanned: ...`. Fatal errors are written to stderr as a single line, such as `scan failed: ...` or `config error: ...`, at every log level and with `--silence-tracing`. Portal entries that cannot be parsed are skipped and counted on stderr (`skipped N node(s) from the portal that could not be parsed`); when none can be parsed the scan fails with code 3. Invalid command-line syntax keeps the argument parser's own exit code. `self-update` exits 0 on success and 1 on failure. A failed capture upload never changes the exit code.
+
+### Watch Mode
+
+Watch mode rescans the clusters that were unhealthy in the previous scan and ends with `All clusters healthy. Exiting watch mode.` (exit code 0) once every one of them has come back from a rescan classified Healthy.
+
+- A watched cluster that a rescan does not return stays watched and is reported on stderr: `cluster prod-pg-app007 was not returned by the scan; still watching it`.
+- If the first scan fails, watch mode exits with code 3. If a later rescan fails, the previous table stays on screen, the error is printed to stderr beneath it, the watched set is kept, and the scan is retried after the interval.
+- Interrupting with Ctrl-C while clusters are still watched exits with code 1.
+
 ## Health States
 
 ### Healthy ✅
@@ -367,9 +391,11 @@ src/
 ├── main.rs                    # Entry point
 ├── config.rs                  # CLI + config file merge
 ├── database_portal.rs         # Node API client
+├── exit.rs                    # Process exit codes
 ├── logging.rs                 # Tracing setup
 ├── pipeline.rs                # Scan -> analyze -> write orchestration
 ├── timings.rs                 # Stage timing instrumentation
+├── watch.rs                   # Watch-mode rescan decision
 └── v2/
     ├── node.rs                # Node data structure
     ├── cluster.rs             # Cluster builder

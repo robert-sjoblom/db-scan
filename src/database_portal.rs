@@ -18,8 +18,16 @@ struct NodesResponse {
     pub count: i32,
 }
 
-fn parse_nodes(items: Vec<serde_json::Value>) -> Vec<Node> {
-    items
+#[derive(Debug)]
+struct ParsedNodes {
+    nodes: Vec<Node>,
+    skipped: usize,
+}
+
+/// Fails when the portal returned items and none of them is a usable node.
+fn parse_nodes(items: Vec<serde_json::Value>) -> anyhow::Result<ParsedNodes> {
+    let total = items.len();
+    let nodes: Vec<Node> = items
         .into_iter()
         .filter_map(|v| match serde_json::from_value::<Node>(v.clone()) {
             Ok(node) => Some(node),
@@ -28,7 +36,28 @@ fn parse_nodes(items: Vec<serde_json::Value>) -> Vec<Node> {
                 None
             }
         })
-        .collect()
+        .collect();
+
+    if total > 0 && nodes.is_empty() {
+        anyhow::bail!("none of the {total} node(s) from the portal could be parsed");
+    }
+
+    Ok(ParsedNodes {
+        skipped: total - nodes.len(),
+        nodes,
+    })
+}
+
+fn skipped_message(skipped: usize) -> String {
+    format!("skipped {skipped} node(s) from the portal that could not be parsed")
+}
+
+fn usable_nodes(items: Vec<serde_json::Value>) -> anyhow::Result<Vec<Node>> {
+    let parsed = parse_nodes(items)?;
+    if parsed.skipped > 0 {
+        eprintln!("{}", skipped_message(parsed.skipped));
+    }
+    Ok(parsed.nodes)
 }
 
 #[instrument(skip_all, level = "INFO")]
@@ -51,7 +80,7 @@ pub(crate) async fn nodes() -> anyhow::Result<Vec<Node>> {
             source = "file",
             "loaded nodes from cache"
         );
-        return Ok(parse_nodes(nodes_response.items));
+        return usable_nodes(nodes_response.items);
     }
 
     let url = &get_config().database_portal_url;
@@ -88,5 +117,68 @@ pub(crate) async fn nodes() -> anyhow::Result<Vec<Node>> {
         source = "api",
         "fetched nodes from API"
     );
-    Ok(parse_nodes(nodes_response.items))
+    usable_nodes(nodes_response.items)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn valid(name: &str) -> serde_json::Value {
+        serde_json::to_value(Node {
+            name: name.to_owned(),
+            ..Node::fixture()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn all_items_parse() {
+        let parsed = parse_nodes(vec![
+            valid("prod-pg-app007-db001.sto1.example.com"),
+            valid("prod-pg-app007-db002.sto2.example.com"),
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.skipped, 0);
+    }
+
+    #[test]
+    fn unparseable_items_are_counted() {
+        let parsed = parse_nodes(vec![
+            valid("prod-pg-app007-db001.sto1.example.com"),
+            json!({"node_name": "prod-pg-app007-db002.sto2.example.com"}),
+            json!("garbage"),
+        ])
+        .unwrap();
+
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.skipped, 2);
+        assert_eq!(
+            skipped_message(parsed.skipped),
+            "skipped 2 node(s) from the portal that could not be parsed"
+        );
+    }
+
+    #[test]
+    fn no_parseable_item_is_an_error() {
+        let error = parse_nodes(vec![json!({"node_name": 1}), json!("garbage")])
+            .expect_err("a list with no usable node must fail");
+
+        assert_eq!(
+            error.to_string(),
+            "none of the 2 node(s) from the portal could be parsed"
+        );
+    }
+
+    #[test]
+    fn empty_list_is_an_empty_success() {
+        let parsed = parse_nodes(vec![]).unwrap();
+
+        assert!(parsed.nodes.is_empty());
+        assert_eq!(parsed.skipped, 0);
+    }
 }

@@ -10,9 +10,13 @@ use super::{
     clippy::too_many_lines,
     reason = "branching on disk column doubles row/header writes"
 )]
-pub(crate) fn render_table(views: &[ClusterView], options: &WriterOptions) -> String {
+pub(crate) fn render_table(
+    views: &[ClusterView],
+    scanned: usize,
+    options: &WriterOptions,
+) -> String {
     if views.is_empty() {
-        return "No clusters to display.".to_owned();
+        return empty_message(scanned);
     }
 
     let use_color = !options.no_color && std::io::stdout().is_terminal();
@@ -146,4 +150,30 @@ pub(crate) fn render_table(views: &[ClusterView], options: &WriterOptions) -> St
     }
 
     output
+}
+
+/// Only healthy clusters are ever hidden, so an empty table over a non-empty
+/// scan means every scanned cluster is healthy.
+fn empty_message(scanned: usize) -> String {
+    if scanned == 0 {
+        "No clusters scanned.\n".to_owned()
+    } else {
+        format!("All {scanned} scanned cluster(s) healthy; nothing to display.\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_scan_reads_differently_from_all_healthy() {
+        let options = WriterOptions::default();
+
+        assert_eq!(render_table(&[], 0, &options), "No clusters scanned.\n");
+        assert_eq!(
+            render_table(&[], 12, &options),
+            "All 12 scanned cluster(s) healthy; nothing to display.\n"
+        );
+    }
 }

@@ -13,6 +13,7 @@
 //!     .source(|ctx, tx| async move {
 //!         tx.send("hello").ok();
 //!         tx.send("world").ok();
+//!         Ok(())
 //!     })
 //!     .stage(|ctx, rx, tx| async move {
 //!         while let Some(s) = rx.recv().await {
@@ -107,7 +108,7 @@ pub struct HasSource<T> {
 /// - `HasSource<T>`: has a source producing `T`, ready for stages or sink
 pub struct Pipeline<Ctx, State> {
     context: Arc<Ctx>,
-    handles: Vec<(Stage, JoinHandle<()>)>,
+    handles: Vec<(Stage, JoinHandle<anyhow::Result<()>>)>,
     state: State,
 }
 
@@ -124,13 +125,16 @@ impl<Ctx: Timings> Pipeline<Ctx, Empty> {
     /// Add a source stage that produces items of type `Out`.
     ///
     /// The source receives a sender and should send items into the pipeline.
+    /// An `Err` from the source fails the whole run: [`RunnablePipeline::run`]
+    /// returns it, so a source that could not produce its input is never
+    /// mistaken for one that produced nothing.
     /// This transitions the pipeline from `Empty` to `HasSource<Out>`.
     pub fn source<Out, F, Fut>(self, stage: Stage, f: F) -> Pipeline<Ctx, HasSource<Out>>
     where
         Ctx: Send + Sync + 'static,
         Out: Send + 'static,
         F: FnOnce(Arc<Ctx>, UnboundedSender<Out>) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -138,8 +142,9 @@ impl<Ctx: Timings> Pipeline<Ctx, Empty> {
         let fut = async move {
             let _ = ctx.timings().send(Event::Start(stage));
             let ctx_for_f = Arc::clone(&ctx);
-            f(ctx_for_f, tx).await;
+            let result = f(ctx_for_f, tx).await;
             let _ = ctx.timings().send(Event::End(stage));
+            result
         };
 
         let mut handles = self.handles;
@@ -173,6 +178,7 @@ impl<Ctx: Timings, In> Pipeline<Ctx, HasSource<In>> {
             let ctx_for_f = Arc::clone(&ctx);
             f(ctx_for_f, self.state.receiver, tx).await;
             let _ = ctx.timings().send(Event::End(stage));
+            Ok(())
         };
 
         let mut handles = self.handles;
@@ -218,20 +224,22 @@ impl<Ctx: Timings, In> Pipeline<Ctx, HasSource<In>> {
 /// Created by calling `sink()` on a pipeline. Call `run()` to execute
 /// all stages concurrently and get the sink's result.
 pub struct RunnablePipeline<R> {
-    handles: Vec<(Stage, JoinHandle<()>)>,
+    handles: Vec<(Stage, JoinHandle<anyhow::Result<()>>)>,
     sink_handle: (Stage, JoinHandle<R>),
 }
 
 impl<R> RunnablePipeline<R> {
     /// Execute the pipeline, waiting for all stages to complete.
     ///
-    /// Returns the result produced by the sink.
+    /// Returns the result produced by the sink, or the first error from a
+    /// stage that failed or panicked.
     pub async fn run(self) -> anyhow::Result<R> {
         let void_futures = self.handles.into_iter().map(|(stage, handle)| async move {
-            handle
-                .await
-                .with_context(|| format!("pipeline stage '{stage}' failed"))?;
-            anyhow::Ok(())
+            let result = match handle.await {
+                Ok(result) => result,
+                Err(join_error) => Err(join_error.into()),
+            };
+            result.with_context(|| format!("pipeline stage '{stage}' failed"))
         });
 
         let sink_stage = self.sink_handle.0;
@@ -271,6 +279,7 @@ mod tests {
             .source(Stage::DatabasePortal, |_ctx, tx| async move {
                 let _ = tx.send("hello");
                 let _ = tx.send("world");
+                Ok(())
             })
             .stage(Stage::Scan, |_ctx, mut rx, tx| async move {
                 while let Some(s) = rx.recv().await {
@@ -289,5 +298,80 @@ mod tests {
             .expect("pipeline should complete successfully");
 
         assert_eq!(result, vec![5, 5]);
+    }
+
+    #[tokio::test]
+    async fn stage_panic_fails_the_run() {
+        let (timings_tx, _) = unbounded_channel::<Event>();
+        let ctx = PipelineContext {
+            timings_tx,
+            writer_options: Arc::new(WriterOptions::default()),
+            capture_client: None,
+        };
+
+        let error = Pipeline::new(ctx)
+            .source(Stage::DatabasePortal, |_ctx, tx| async move {
+                let _ = tx.send("hello");
+                Ok(())
+            })
+            .stage(
+                Stage::Scan,
+                |_ctx, _rx, _tx: UnboundedSender<&str>| async move {
+                    panic!("stage blew up");
+                },
+            )
+            .sink(Stage::Write, |_ctx, mut rx| async move {
+                let mut count = 0;
+                while rx.recv().await.is_some() {
+                    count += 1;
+                }
+                count
+            })
+            .run()
+            .await
+            .expect_err("a panicking stage must fail the run");
+
+        assert!(
+            format!("{error:#}").starts_with("pipeline stage 'Scan' failed: "),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn source_error_fails_the_run() {
+        let (timings_tx, _) = unbounded_channel::<Event>();
+        let ctx = PipelineContext {
+            timings_tx,
+            writer_options: Arc::new(WriterOptions::default()),
+            capture_client: None,
+        };
+
+        let error = Pipeline::new(ctx)
+            .source(
+                Stage::DatabasePortal,
+                |_ctx, _tx: UnboundedSender<&str>| async move {
+                    Err::<(), _>(anyhow::anyhow!("node list unavailable"))
+                },
+            )
+            .stage(Stage::Scan, |_ctx, mut rx, tx| async move {
+                while let Some(s) = rx.recv().await {
+                    let _ = tx.send(s);
+                }
+            })
+            .sink(Stage::Write, |_ctx, mut rx| async move {
+                let mut count = 0;
+                while rx.recv().await.is_some() {
+                    count += 1;
+                }
+                count
+            })
+            .run()
+            .await
+            .expect_err("a failed source must fail the run");
+
+        assert_eq!(
+            format!("{error:#}"),
+            "pipeline stage 'Node Discovery' failed: node list unavailable"
+        );
     }
 }
