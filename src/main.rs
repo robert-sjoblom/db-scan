@@ -1,13 +1,17 @@
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
+    io::Write as _,
+    process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use regex_lite::Regex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     config::{CONFIG, get_config},
+    exit::Exit,
     pipeline::{Pipeline, PipelineContext},
     timings::{Event, Stage},
     v2::{
@@ -17,50 +21,56 @@ use crate::{
         db,
         node::Node,
         scan::scan_nodes,
-        writer::{ScanResult, WriterOptions, write_results},
+        writer::{ClusterOutcome, ScanResult, Status, WriterOptions, write_results},
     },
+    watch::WatchDecision,
 };
 
 mod config;
 mod database_portal;
 mod errors;
+mod exit;
 mod logging;
 mod pipeline;
 mod timings;
 mod updater;
 mod v2;
+mod watch;
 
-fn main() {
+fn main() -> ExitCode {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Install rustls default crypto provider");
 
     // Self-update fast path: bypass config validation (which requires PGPASSWORD etc).
     if std::env::args().nth(1).as_deref() == Some("self-update") {
-        if let Err(e) = updater::update() {
-            eprintln!("self-update failed: {e:#}");
-            std::process::exit(1);
+        return match updater::update() {
+            Ok(()) => Exit::Success,
+            Err(e) => {
+                eprintln!("self-update failed: {e:#}");
+                Exit::SelfUpdateFailed
+            }
         }
-        return;
+        .into();
     }
     let args = match config::load() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("config error: {e:#}");
-            std::process::exit(2);
+            return Exit::Config.into();
         }
     };
 
     if args.print_config {
         println!("{args:#?}");
-        std::process::exit(0);
+        return Exit::Success.into();
     }
 
-    run(args);
+    run(args).into()
 }
 
 #[tokio::main]
-async fn run(args: config::DbScanConfig) {
+async fn run(args: config::DbScanConfig) -> Exit {
     if !args.silence_tracing {
         logging::setup(args.log_level.clone());
     }
@@ -97,7 +107,7 @@ async fn run(args: config::DbScanConfig) {
     }
 }
 
-async fn run_single_scan(writer_options: Arc<WriterOptions>) {
+async fn run_single_scan(writer_options: Arc<WriterOptions>) -> Exit {
     let now = Instant::now();
 
     let (timings_tx, timings_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -120,50 +130,84 @@ async fn run_single_scan(writer_options: Arc<WriterOptions>) {
     }
 
     match result {
-        Ok(scan_result) => print!("{}", scan_result.output),
-        Err(e) => tracing::error!(error = %e, "scan failed"),
+        Ok(scan_result) => {
+            print!("{}", scan_result.output);
+            let exit = Exit::from_outcomes(&scan_result.outcomes);
+            match exit {
+                Exit::NothingScanned => {
+                    eprintln!("{}", nothing_scanned_message(get_config().cluster.as_ref()));
+                }
+                Exit::Unhealthy => eprintln!("{}", unhealthy_message(&scan_result.outcomes)),
+                Exit::Success | Exit::Config | Exit::ScanFailed | Exit::SelfUpdateFailed => {}
+            }
+            exit
+        }
+        Err(e) => {
+            eprintln!("{}", scan_failed_message(&e));
+            Exit::ScanFailed
+        }
     }
 }
 
-async fn run_watch_mode(writer_options: Arc<WriterOptions>, interval: Duration) {
-    let mut cluster_filter: Option<HashSet<String>> = None;
+const CLEAR_SCREEN: &str = "\x1B[2J\x1B[1;1H";
+
+async fn run_watch_mode(writer_options: Arc<WriterOptions>, interval: Duration) -> Exit {
+    let mut watched: Option<BTreeSet<String>> = None;
     let mut last_output = String::new();
 
     loop {
-        // Clear screen
-        print!("\x1B[2J\x1B[1;1H");
-
-        // Timings are intentionally discarded in watch mode (screen is cleared anyway)
+        // Timings are intentionally discarded in watch mode
         let (timings_tx, _) = tokio::sync::mpsc::unbounded_channel::<Event>();
 
-        let result = run_scan(
-            &timings_tx,
-            Arc::clone(&writer_options),
-            cluster_filter.as_ref(),
-        )
-        .await;
-
-        match result {
-            Ok(scan_result) => {
-                print!("{}", scan_result.output);
-                last_output = scan_result.output;
-
-                if scan_result.clusters_to_rescan.is_empty() {
-                    println!("\nAll clusters healthy. Exiting watch mode.");
-                    break;
+        let outcomes =
+            match run_scan(&timings_tx, Arc::clone(&writer_options), watched.as_ref()).await {
+                Ok(scan_result) => {
+                    // Cleared only when a new table replaces the old one, and
+                    // flushed at once so stderr lines land below it. A failed
+                    // scan leaves the previous table on screen.
+                    print!("{CLEAR_SCREEN}{}", scan_result.output);
+                    let _ = std::io::stdout().flush();
+                    last_output = scan_result.output;
+                    Ok(scan_result.outcomes)
                 }
+                Err(e) => Err(e),
+            };
 
+        match watch::decide(watched.as_ref(), outcomes) {
+            WatchDecision::AllClear => {
+                println!("\nAll clusters healthy. Exiting watch mode.");
+                return Exit::Success;
+            }
+            WatchDecision::NothingScanned => {
+                eprintln!("{}", nothing_scanned_message(get_config().cluster.as_ref()));
+                return Exit::NothingScanned;
+            }
+            WatchDecision::Abort { error } => {
+                eprintln!("{}", scan_failed_message(&error));
+                return Exit::ScanFailed;
+            }
+            WatchDecision::Rescan {
+                watched: next,
+                missing,
+            } => {
+                for name in &missing {
+                    eprintln!("{}", missing_cluster_message(name));
+                }
                 println!(
-                    "\nRescanning {} unhealthy cluster(s) in {} seconds...",
-                    scan_result.clusters_to_rescan.len(),
+                    "\nRescanning {} cluster(s) in {} seconds...",
+                    next.len(),
                     interval.as_secs()
                 );
-                cluster_filter = Some(scan_result.clusters_to_rescan);
+                watched = Some(next);
             }
-            Err(e) => {
-                tracing::error!(error = %e, "scan failed");
-                println!(
-                    "\nScan failed. Retrying in {} seconds...",
+            WatchDecision::Retry {
+                watched: kept,
+                error,
+            } => {
+                eprintln!("{}", scan_failed_message(&error));
+                eprintln!(
+                    "Still watching {} cluster(s). Retrying in {} seconds...",
+                    kept.len(),
                     interval.as_secs()
                 );
             }
@@ -174,17 +218,49 @@ async fn run_watch_mode(writer_options: Arc<WriterOptions>, interval: Duration) 
             _ = tokio::signal::ctrl_c() => {
                 println!("\n\nInterrupted. Last scan state:");
                 print!("{}", last_output);
-                break;
+                return Exit::Unhealthy;
             }
             () = tokio::time::sleep(interval) => {}
         }
     }
 }
 
+fn scan_failed_message(error: &anyhow::Error) -> String {
+    format!("scan failed: {error:#}")
+}
+
+fn nothing_scanned_message(cluster_pattern: Option<&Regex>) -> String {
+    match cluster_pattern {
+        Some(pattern) => format!(
+            "nothing scanned: no nodes matched --cluster '{}'",
+            pattern.as_str()
+        ),
+        None => "nothing scanned: the node list is empty".to_owned(),
+    }
+}
+
+fn unhealthy_message(outcomes: &[ClusterOutcome]) -> String {
+    let unhealthy = outcomes
+        .iter()
+        .filter(|o| match o.status {
+            Status::Healthy => false,
+            Status::Unknown | Status::Degraded | Status::Critical => true,
+        })
+        .count();
+    format!(
+        "{unhealthy} of {} scanned cluster(s) not healthy",
+        outcomes.len()
+    )
+}
+
+fn missing_cluster_message(name: &str) -> String {
+    format!("cluster {name} was not returned by the scan; still watching it")
+}
+
 async fn run_scan(
     timings_tx: &UnboundedSender<Event>,
     writer_options: Arc<WriterOptions>,
-    cluster_filter: Option<&HashSet<String>>,
+    watched: Option<&BTreeSet<String>>,
 ) -> anyhow::Result<ScanResult> {
     let cfg = get_config();
 
@@ -211,11 +287,11 @@ async fn run_scan(
     let pipeline_ctx = PipelineContext::new(timings_tx.clone(), writer_options, capture_client);
 
     // Clone filter for the spawned task (needs 'static)
-    let filter = cluster_filter.cloned();
+    let watched = watched.cloned();
 
     Pipeline::new(pipeline_ctx)
-        .source(Stage::DatabasePortal, move |ctx, tx| {
-            filter_nodes(ctx, tx, filter)
+        .source(Stage::DatabasePortal, move |_ctx, tx| {
+            send_matching_nodes(database_portal::nodes(), cfg.cluster.as_ref(), watched, tx)
         })
         .stage(Stage::Scan, |ctx, rx, tx| {
             scan_nodes(Arc::clone(&ctx), rx, tx)
@@ -234,24 +310,21 @@ async fn run_scan(
         .await
 }
 
-async fn filter_nodes(
-    ctx: Arc<PipelineContext>,
+/// Sends the nodes that pass the filters into the pipeline. A node list that
+/// could not be obtained is an error; a list the filters reduce to nothing is
+/// an empty, successful source.
+async fn send_matching_nodes(
+    nodes: impl Future<Output = anyhow::Result<Vec<Node>>>,
+    cluster_pattern: Option<&Regex>,
+    watched: Option<BTreeSet<String>>,
     tx: UnboundedSender<Node>,
-    cluster_filter: Option<HashSet<String>>,
-) {
-    let nodes = match database_portal::nodes().await {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            tracing::error!(error = ?e, "failed to fetch nodes from database portal");
-            let _ = ctx.timings_tx.send(Event::End(Stage::DatabasePortal));
-            return;
-        }
-    };
+) -> anyhow::Result<()> {
+    let nodes = nodes.await?;
 
     for node in nodes
         .into_iter()
         .filter(|n| {
-            let passes_cli_filter = match &get_config().cluster {
+            let passes_cli_filter = match cluster_pattern {
                 Some(re) => {
                     let matches = re.is_match(&n.cluster_name());
                     tracing::trace!(
@@ -269,7 +342,7 @@ async fn filter_nodes(
             }
 
             // Watch mode cluster filter (exact match)
-            match &cluster_filter {
+            match &watched {
                 Some(filter) => {
                     let matches = filter.contains(&n.cluster_name());
                     tracing::debug!(cluster_name = %n.cluster_name(), matches, "watch filter");
@@ -291,5 +364,123 @@ async fn filter_nodes(
             tracing::warn!("receiver dropped, stopping node enumeration");
             break;
         }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    fn node(name: &str) -> Node {
+        Node {
+            name: name.to_owned(),
+            ..Node::fixture()
+        }
+    }
+
+    fn drain(mut rx: tokio::sync::mpsc::UnboundedReceiver<Node>) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Ok(node) = rx.try_recv() {
+            names.push(node.name);
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn node_list_failure_is_an_error() {
+        let (tx, rx) = unbounded_channel();
+
+        let error = send_matching_nodes(
+            async { Err(anyhow::anyhow!("connection refused").context("fetch node list")) },
+            None,
+            None,
+            tx,
+        )
+        .await
+        .expect_err("a failed node list must fail the source");
+
+        assert_eq!(
+            scan_failed_message(&error),
+            "scan failed: fetch node list: connection refused"
+        );
+        assert!(drain(rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn filter_matching_nothing_is_an_empty_success() {
+        let (tx, rx) = unbounded_channel();
+        let pattern = Regex::new("prod-pg-app999").unwrap();
+
+        send_matching_nodes(
+            async { Ok(vec![node("prod-pg-app007-db001.sto1.example.com")]) },
+            Some(&pattern),
+            None,
+            tx,
+        )
+        .await
+        .expect("an empty match is a successful source");
+
+        assert!(drain(rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn watched_set_restricts_nodes_by_exact_cluster_name() {
+        let (tx, rx) = unbounded_channel();
+        let watched = BTreeSet::from(["prod-pg-app007".to_owned()]);
+
+        send_matching_nodes(
+            async {
+                Ok(vec![
+                    node("prod-pg-app007-db001.sto1.example.com"),
+                    node("prod-pg-app0071-db001.sto1.example.com"),
+                ])
+            },
+            None,
+            Some(watched),
+            tx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(drain(rx), ["prod-pg-app007-db001.sto1.example.com"]);
+    }
+
+    #[test]
+    fn unhealthy_message_counts_every_non_healthy_tier() {
+        let outcomes: Vec<ClusterOutcome> = [
+            Status::Healthy,
+            Status::Degraded,
+            Status::Critical,
+            Status::Unknown,
+        ]
+        .into_iter()
+        .map(|status| ClusterOutcome {
+            name: "prod-pg-app001".to_owned(),
+            status,
+        })
+        .collect();
+
+        assert_eq!(
+            unhealthy_message(&outcomes),
+            "3 of 4 scanned cluster(s) not healthy"
+        );
+    }
+
+    #[test]
+    fn nothing_scanned_message_names_the_filter() {
+        let pattern = Regex::new("prod-pg-app999").unwrap();
+
+        assert_eq!(
+            nothing_scanned_message(Some(&pattern)),
+            "nothing scanned: no nodes matched --cluster 'prod-pg-app999'"
+        );
+        assert_eq!(
+            nothing_scanned_message(None),
+            "nothing scanned: the node list is empty"
+        );
     }
 }
