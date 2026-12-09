@@ -54,17 +54,7 @@ impl CsvWriter {
         let Some(ref mut writer) = self.writer else {
             return;
         };
-        if let Err(e) = writeln!(
-            writer,
-            "{},{},{},{},{},{},\"{}\"",
-            view.status.as_str(),
-            view.name,
-            view.primary_content(RenderMode::Plain),
-            view.replicas_content(RenderMode::Plain),
-            view.lag_bytes.map_or_default(|l| l.to_string()),
-            view.reason.short,
-            view.reason.details_json.replace('"', "\"\"")
-        ) {
+        if let Err(e) = writeln!(writer, "{}", format_row(view)) {
             tracing::error!(path = %self.path, error = %e, "failed to write CSV row");
         }
     }
@@ -79,6 +69,19 @@ impl CsvWriter {
             tracing::info!(path = %self.path, "CSV written successfully");
         }
     }
+}
+
+pub(crate) fn format_row(view: &ClusterView) -> String {
+    format!(
+        "{},{},{},{},{},{},\"{}\"",
+        view.status.as_str(),
+        view.name,
+        view.primary_content(RenderMode::Plain),
+        view.replicas_content(RenderMode::Plain),
+        view.lag_bytes.map_or_default(|l| l.to_string()),
+        view.reason.short,
+        view.reason.details_json.replace('"', "\"\"")
+    )
 }
 
 #[cfg(test)]

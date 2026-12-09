@@ -41,7 +41,7 @@ pub type Confidence = crate::v2::analyze::split_brain::Confidence;
 #[cfg(test)]
 pub type ReplicationLink = crate::v2::analyze::split_brain::ReplicationLink;
 
-pub(crate) use split_brain::fleet_application_name;
+pub(crate) use split_brain::{candidates_in_name_order, fleet_application_name};
 
 mod checks;
 mod classify;

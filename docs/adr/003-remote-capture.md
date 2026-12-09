@@ -109,6 +109,8 @@ When the block is absent or `enabled: false`, the capture client is `None` in `P
 
 `ClusterHealth` and its full transitive type graph (`Cluster`, `AnalyzedNode`, `Verdict`, `ClusterVerdict`, `NodeVerdict`, `Reason`, `SplitBrainInfo`, `Confidence`, leaf types) derive `Serialize`. The blob is `serde_json::Value` produced via `json!(c)`, sent as `JSONB`.
 
+A captured `SplitBrainInfo` is the resolver's raw result: `true_primary` is a label, and it is a pick only when the result designates a primary (resolution other than `Indeterminate` and confidence other than `Refuse`; ADR-002 §3).
+
 No envelope struct (`Capture { metadata, analyzed: Vec<...> }`) -- the metadata that matters per-cluster (cluster name, scan time, binary version) is either a top-level column or implicit in the row.
 
 ### 8. Watch mode

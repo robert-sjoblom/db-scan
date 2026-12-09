@@ -65,6 +65,18 @@ pub enum SplitBrainResolution {
     Indeterminate,
 }
 
+impl SplitBrainResolution {
+    pub(crate) fn variant_name(&self) -> &'static str {
+        match self {
+            SplitBrainResolution::HigherTimeline { .. } => "HigherTimeline",
+            SplitBrainResolution::ReplicaFollowing { .. } => "ReplicaFollowing",
+            SplitBrainResolution::Both { .. } => "Both",
+            SplitBrainResolution::LowerTimelineHasQuorum { .. } => "LowerTimelineHasQuorum",
+            SplitBrainResolution::Indeterminate => "Indeterminate",
+        }
+    }
+}
+
 /// Information extracted from timeline analysis of multiple primaries.
 ///
 /// Used during split-brain resolution to categorize primaries by their timeline.
@@ -90,6 +102,41 @@ pub struct SplitBrainInfo {
     pub resolution: SplitBrainResolution,
     pub confidence: Confidence,
     pub findings: Vec<SplitBrainFinding>,
+}
+
+impl SplitBrainInfo {
+    /// False when the resolver stands behind no candidate: the evidence was
+    /// inconclusive (`Indeterminate`) or a gate or guard declined to interpret it
+    /// (`Refuse`). `true_primary` is then a label only, and every output surface
+    /// shows `candidates()` in its place.
+    pub(crate) fn designates_primary(&self) -> bool {
+        match (&self.resolution, self.confidence) {
+            (SplitBrainResolution::Indeterminate, _) | (_, Confidence::Refuse) => false,
+            (
+                SplitBrainResolution::HigherTimeline { .. }
+                | SplitBrainResolution::ReplicaFollowing { .. }
+                | SplitBrainResolution::Both { .. }
+                | SplitBrainResolution::LowerTimelineHasQuorum { .. },
+                Confidence::Conflicting | Confidence::BestEffort,
+            ) => true,
+        }
+    }
+
+    /// Every node claiming primary, in name order.
+    pub(crate) fn candidates(&self) -> Vec<&NodeName> {
+        candidates_in_name_order(&self.true_primary, &self.stale_primaries)
+    }
+}
+
+pub(crate) fn candidates_in_name_order<'a>(
+    true_primary: &'a NodeName,
+    stale_primaries: &'a [NodeName],
+) -> Vec<&'a NodeName> {
+    let mut candidates: Vec<&NodeName> = std::iter::once(true_primary)
+        .chain(stale_primaries)
+        .collect();
+    candidates.sort();
+    candidates
 }
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Copy, Clone, Serialize)]
@@ -1396,6 +1443,88 @@ mod tests {
     ) {
         let actual = determine_confidence_level(&input, true_primary);
         assert_eq!(actual, expected);
+    }
+
+    fn labelled(resolution: SplitBrainResolution, confidence: Confidence) -> SplitBrainInfo {
+        SplitBrainInfo {
+            true_primary: "db002".to_owned(),
+            stale_primaries: vec!["db003".to_owned(), "db001".to_owned()],
+            resolution,
+            confidence,
+            findings: vec![],
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::higher_timeline(SplitBrainResolution::HigherTimeline {
+        true_primary_timeline: 12,
+        stale_timeline: 11,
+        fork_lsn: None,
+    })]
+    #[case::replica_following(SplitBrainResolution::ReplicaFollowing {
+        replicas_following_true: vec!["db003".to_owned()],
+    })]
+    #[case::both(SplitBrainResolution::Both {
+        true_primary_timeline: 12,
+        stale_timeline: 11,
+        replicas_following_true: vec!["db003".to_owned()],
+        fork_lsn: None,
+    })]
+    #[case::lower_timeline_has_quorum(SplitBrainResolution::LowerTimelineHasQuorum {
+        true_primary_timeline: 11,
+        stale_timeline: 12,
+        replicas_following_true: vec!["db003".to_owned()],
+        fork_lsn: None,
+    })]
+    fn resolved_result_designates_a_primary_unless_refused(
+        #[case] resolution: SplitBrainResolution,
+    ) {
+        assert!(labelled(resolution.clone(), Confidence::BestEffort).designates_primary());
+        assert!(labelled(resolution.clone(), Confidence::Conflicting).designates_primary());
+        assert!(!labelled(resolution, Confidence::Refuse).designates_primary());
+    }
+
+    #[test]
+    fn indeterminate_designates_no_primary_at_any_confidence() {
+        use strum::IntoEnumIterator as _;
+
+        for confidence in Confidence::iter() {
+            assert!(
+                !labelled(SplitBrainResolution::Indeterminate, confidence).designates_primary(),
+                "{confidence:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_are_in_name_order_whichever_holds_the_label() {
+        let info = labelled(SplitBrainResolution::Indeterminate, Confidence::Refuse);
+
+        assert_eq!(info.candidates(), ["db001", "db002", "db003"]);
+    }
+
+    #[test]
+    fn sanity_gate_on_a_resolved_result_designates_no_primary() {
+        let db1 = NodeBuilder::new("db001")
+            .with_id(1)
+            .with_ip(IP_DB1)
+            .with_primary(
+                PrimaryHealthBuilder::new()
+                    .with_timeline(11)
+                    .with_synchronous_standby_names(&fleet_ssn("db001"))
+                    .with_synchronous_commit("off")
+                    .build(),
+            )
+            .build();
+        let db2 = primary_with_followers(2, "db002", IP_DB2, 12, &["db003"]);
+        let db3 = replica_following(3, "db003", IP_DB2, 12);
+
+        let info = resolve_split_brain(&[&db1, &db2], &[&db3]);
+
+        assert!(matches!(info.resolution, SplitBrainResolution::Both { .. }));
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert_eq!(info.true_primary, "db002");
+        assert!(!info.designates_primary());
     }
 
     #[test]

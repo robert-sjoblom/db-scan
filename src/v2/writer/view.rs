@@ -62,6 +62,8 @@ pub(crate) enum PrimaryView {
         true_primary: NodeView,
         stale: Vec<NodeView>,
     },
+    /// Split brain with no primary designated: every candidate, in name order.
+    SplitBrainUndesignated(Vec<NodeView>),
 }
 
 impl PrimaryView {
@@ -76,6 +78,11 @@ impl PrimaryView {
             } => {
                 let stale_strs: Vec<String> = stale.iter().map(|n| n.render(mode)).collect();
                 format!("{} vs {}", true_primary.render(mode), stale_strs.join(","))
+            }
+            PrimaryView::SplitBrainUndesignated(candidates) => {
+                let candidate_strs: Vec<String> =
+                    candidates.iter().map(|n| n.render(mode)).collect();
+                format!("? {}", candidate_strs.join("/"))
             }
         }
     }
@@ -107,6 +114,9 @@ pub(crate) enum ReplicasView {
     },
     /// (`replica_node`, `true_primary_node`) pairs for split-brain following display.
     SplitBrainFollowing(Vec<(NodeView, NodeView)>),
+    /// Replicas with a gated follower link in a split brain with no primary
+    /// designated; the primary they would be attributed to is withheld.
+    SplitBrainUndesignated(Vec<NodeView>),
 }
 
 impl ReplicasView {
@@ -141,6 +151,16 @@ impl ReplicasView {
                     .map(|(replica, primary)| {
                         format!("{}->{}", replica.render(mode), primary.render(mode))
                     })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+            ReplicasView::SplitBrainUndesignated(replicas) => {
+                if replicas.is_empty() {
+                    return "-".to_owned();
+                }
+                replicas
+                    .iter()
+                    .map(|replica| format!("{}->?", replica.render(mode)))
                     .collect::<Vec<_>>()
                     .join(",")
             }
