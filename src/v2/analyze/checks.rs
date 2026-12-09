@@ -356,20 +356,22 @@ fn primary_sees_streaming(primary: &AnalyzedNode, node: &AnalyzedNode) -> bool {
         .any(|c| c.state.is_streaming() && c.client_addr.as_deref() == Some(node_ip.as_str()))
 }
 
+/// Byte position of a `PostgreSQL` LSN ("XXX/YYYYYYYY", both parts hexadecimal).
+/// Returns None if the LSN is invalid.
+pub(super) fn parse_lsn(lsn: &str) -> Option<u64> {
+    let parts: Vec<&str> = lsn.split('/').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let high = u64::from_str_radix(parts[0], 16).ok()?;
+    let low = u64::from_str_radix(parts[1], 16).ok()?;
+    Some((high << 32) | low)
+}
+
 /// Calculate byte difference between two `PostgreSQL` LSNs
 /// LSN format: "XXX/YYYYYYYY" where both parts are hexadecimal
 /// Returns None if LSNs are invalid.
 pub(super) fn pg_lsn_diff(lsn1: &str, lsn2: &str) -> Option<u64> {
-    pub(super) fn parse_lsn(lsn: &str) -> Option<u64> {
-        let parts: Vec<&str> = lsn.split('/').collect();
-        if parts.len() != 2 {
-            return None;
-        }
-        let high = u64::from_str_radix(parts[0], 16).ok()?;
-        let low = u64::from_str_radix(parts[1], 16).ok()?;
-        Some((high << 32) | low)
-    }
-
     let pos1 = parse_lsn(lsn1)?;
     let pos2 = parse_lsn(lsn2)?;
 

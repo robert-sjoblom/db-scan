@@ -64,6 +64,8 @@ pub(crate) mod tests_common {
         replication_count: usize,
         followers: Vec<String>,
         follower_state: ReplicationState,
+        follower_reply_time: Option<DateTime<Utc>>,
+        follower_reply_time_missing: bool,
         system_identfier: String,
         timeline_history: Option<String>,
         replay_lag: Option<String>,
@@ -95,6 +97,8 @@ pub(crate) mod tests_common {
                 replication_count: 0,
                 followers: Vec::new(),
                 follower_state: ReplicationState::Streaming,
+                follower_reply_time: None,
+                follower_reply_time_missing: false,
                 system_identfier: "6968745321024393216".to_owned(),
                 timeline_history: None,
                 replay_lag: None,
@@ -135,6 +139,19 @@ pub(crate) mod tests_common {
         /// row. Default is `Streaming`.
         pub fn with_follower_state(mut self, state: ReplicationState) -> Self {
             self.follower_state = state;
+            self
+        }
+
+        /// Override `reply_time` on every generated `pg_stat_replication` row.
+        /// Default is the wall clock, which the gate reads as fresh.
+        pub fn with_follower_reply_time(mut self, reply_time: DateTime<Utc>) -> Self {
+            self.follower_reply_time = Some(reply_time);
+            self
+        }
+
+        /// NULL `reply_time` on every generated `pg_stat_replication` row.
+        pub fn without_follower_reply_time(mut self) -> Self {
+            self.follower_reply_time_missing = true;
             self
         }
 
@@ -226,7 +243,11 @@ pub(crate) mod tests_common {
                     replay_lag: self.replay_lag.clone(),
                     sync_priority: 1,
                     sync_state: self.sync_state.clone(),
-                    reply_time: Some(Utc::now()),
+                    reply_time: if self.follower_reply_time_missing {
+                        None
+                    } else {
+                        Some(self.follower_reply_time.unwrap_or_else(Utc::now))
+                    },
                 })
                 .collect();
 
@@ -273,6 +294,7 @@ pub(crate) mod tests_common {
         wal_receiver_status: String,
         last_msg_receipt_time: Option<DateTime<Utc>>,
         has_wal_receiver: bool,
+        flushed_lsn: String,
         last_wal_replay_lsn: Option<String>,
         last_wal_receive_lsn: Option<String>,
     }
@@ -292,6 +314,7 @@ pub(crate) mod tests_common {
                 wal_receiver_status: "streaming".to_owned(),
                 last_msg_receipt_time: Some(Utc::now()),
                 has_wal_receiver: true,
+                flushed_lsn: "48F/6957B540".to_owned(),
                 last_wal_replay_lsn: None,
                 last_wal_receive_lsn: None,
             }
@@ -327,6 +350,21 @@ pub(crate) mod tests_common {
             self
         }
 
+        pub fn with_flushed_lsn(mut self, lsn: &str) -> Self {
+            self.flushed_lsn = lsn.to_owned();
+            self
+        }
+
+        pub fn with_last_wal_replay_lsn(mut self, lsn: &str) -> Self {
+            self.last_wal_replay_lsn = Some(lsn.to_owned());
+            self
+        }
+
+        pub fn with_last_wal_receive_lsn(mut self, lsn: &str) -> Self {
+            self.last_wal_receive_lsn = Some(lsn.to_owned());
+            self
+        }
+
         pub fn without_wal_receiver(mut self) -> Self {
             self.has_wal_receiver = false;
             self
@@ -345,7 +383,7 @@ pub(crate) mod tests_common {
                     receive_start_lsn: "47F/67000000".to_owned(),
                     receive_start_tli: self.timeline_id,
                     written_lsn: "48F/6957B540".to_owned(),
-                    flushed_lsn: "48F/6957B540".to_owned(),
+                    flushed_lsn: self.flushed_lsn,
                     received_tli: self.timeline_id,
                     last_msg_send_time: Some(Utc::now()),
                     last_msg_receipt_time: self.last_msg_receipt_time,
