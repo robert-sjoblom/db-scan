@@ -244,7 +244,8 @@ CRITICAL prod-pg-app123 db001@sto1⁷ vs db002@sto2⁸ db003@sto3->db001@sto1 - 
 Notes on the format:
 - `PRIMARY` and replica cells include the node's zone (`@sto1`).
 - A chained replica shows its upstream: `db003@sto3->db001@sto1`.
-- When split-brain is detected, the primary cell lists candidates side-by-side with superscript timeline markers; footnote keys appear below the table.
+- When split-brain is detected, the primary cell reads `<keep> vs <stale>` with superscript timeline markers; footnote keys appear below the table.
+- When the split-brain cannot be resolved (`REFUSE/...` or `cannot determine true primary` in `REASON`), no node is singled out: the primary cell lists every candidate in name order behind a `?` (`? db001@sto1/db002@sto2`), a following replica shows `db003@sto3->?`, and `details_json` has `"true_primary": null` with the nodes under `candidates`. Check `true_primary` / `confidence` before reading `resolution`.
 - `LAG` shows `-` when not applicable (no replica or no measurement), otherwise a byte count (e.g. `80MB`).
 - `DISK` is only populated when `--check-disks` is enabled.
 

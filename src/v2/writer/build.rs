@@ -5,7 +5,8 @@ use crate::{
     v2::{
         analyze::{
             AnalyzedCluster, ClusterHealth, ClusterVerdict, Confidence, NodeVerdict, Reason,
-            SplitBrainFinding, SplitBrainInfo, SplitBrainResolution, fleet_application_name,
+            SplitBrainFinding, SplitBrainInfo, SplitBrainResolution, candidates_in_name_order,
+            fleet_application_name,
         },
         cluster::EXPECTED_NODE_COUNT,
         scan::{
@@ -182,36 +183,7 @@ fn build_primary_replicas_for_critical(
             let Some(ClusterVerdict::SplitBrain(info)) = cluster.verdict.cluster_verdict() else {
                 unreachable!("Reason::SplitBrain implies ClusterVerdict::SplitBrain");
             };
-            let show_tl = timelines_differ(&cluster.cluster.nodes);
-            let true_tl = if show_tl {
-                find_node_timeline(&info.true_primary, &cluster.cluster.nodes)
-            } else {
-                None
-            };
-            let stale: Vec<NodeView> = info
-                .stale_primaries
-                .iter()
-                .map(|s| {
-                    let tl = if show_tl {
-                        find_node_timeline(s, &cluster.cluster.nodes)
-                    } else {
-                        None
-                    };
-                    NodeView {
-                        display: extract_db_number(s),
-                        timeline: tl,
-                    }
-                })
-                .collect();
-            let primary = PrimaryView::SplitBrain {
-                true_primary: NodeView {
-                    display: extract_db_number(&info.true_primary),
-                    timeline: true_tl,
-                },
-                stale,
-            };
-            let replicas = build_split_brain_replicas(info);
-            (primary, replicas)
+            split_brain_views(info, &cluster.cluster.nodes)
         }
         Reason::WritesBlocked | Reason::WritesUnprotected => {
             let show_tl = timelines_differ(&cluster.cluster.nodes);
@@ -241,6 +213,34 @@ fn build_primary_replicas_for_critical(
     }
 }
 
+/// PRIMARY and REPLICAS for a split brain. With no primary designated both name
+/// the nodes involved without attributing the role to any of them.
+fn split_brain_views(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> (PrimaryView, ReplicasView) {
+    let show_tl = timelines_differ(nodes);
+    let node_view = |name: &str| NodeView {
+        display: extract_db_number(name),
+        timeline: show_tl.then(|| find_node_timeline(name, nodes)).flatten(),
+    };
+    let primary = if info.designates_primary() {
+        PrimaryView::SplitBrain {
+            true_primary: node_view(&info.true_primary),
+            stale: info
+                .stale_primaries
+                .iter()
+                .map(|stale| node_view(stale))
+                .collect(),
+        }
+    } else {
+        PrimaryView::SplitBrainUndesignated(
+            info.candidates()
+                .into_iter()
+                .map(|candidate| node_view(candidate))
+                .collect(),
+        )
+    };
+    (primary, build_split_brain_replicas(info))
+}
+
 fn build_split_brain_replicas(info: &SplitBrainInfo) -> ReplicasView {
     match &info.resolution {
         SplitBrainResolution::ReplicaFollowing {
@@ -254,26 +254,32 @@ fn build_split_brain_replicas(info: &SplitBrainInfo) -> ReplicasView {
             replicas_following_true,
             ..
         } => {
-            let true_primary_display = extract_db_number(&info.true_primary);
-            let pairs: Vec<(NodeView, NodeView)> = replicas_following_true
-                .iter()
-                .map(|r| {
-                    (
-                        NodeView {
-                            display: extract_db_number(r),
-                            timeline: None,
-                        },
-                        NodeView {
-                            display: true_primary_display.clone(),
-                            timeline: None,
-                        },
-                    )
-                })
-                .collect();
-            if pairs.is_empty() {
+            let replica_view = |replica: &String| NodeView {
+                display: extract_db_number(replica),
+                timeline: None,
+            };
+            if replicas_following_true.is_empty() {
                 ReplicasView::None
+            } else if info.designates_primary() {
+                let true_primary_display = extract_db_number(&info.true_primary);
+                ReplicasView::SplitBrainFollowing(
+                    replicas_following_true
+                        .iter()
+                        .map(|replica| {
+                            (
+                                replica_view(replica),
+                                NodeView {
+                                    display: true_primary_display.clone(),
+                                    timeline: None,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
             } else {
-                ReplicasView::SplitBrainFollowing(pairs)
+                ReplicasView::SplitBrainUndesignated(
+                    replicas_following_true.iter().map(replica_view).collect(),
+                )
             }
         }
         SplitBrainResolution::HigherTimeline { .. } | SplitBrainResolution::Indeterminate => {
@@ -325,6 +331,30 @@ fn log_degraded(cluster: &str, reason: &str, lag: u64) {
     );
 }
 
+/// Fields of the `SPLIT BRAIN DETECTED` event; a `None` field is left out of it.
+/// A result that designates no primary names `candidates` and neither role.
+#[derive(Debug, PartialEq, Eq)]
+struct SplitBrainEvent<'a> {
+    true_primary: Option<&'a str>,
+    stale_primaries: Option<&'a [String]>,
+    candidates: Option<Vec<&'a String>>,
+    resolution: &'static str,
+    resolution_detail: Option<&'a SplitBrainResolution>,
+    confidence: Confidence,
+}
+
+fn split_brain_event(info: &SplitBrainInfo) -> SplitBrainEvent<'_> {
+    let designated = info.designates_primary();
+    SplitBrainEvent {
+        true_primary: designated.then_some(info.true_primary.as_str()),
+        stale_primaries: designated.then_some(info.stale_primaries.as_slice()),
+        candidates: (!designated).then(|| info.candidates()),
+        resolution: info.resolution.variant_name(),
+        resolution_detail: designated.then_some(&info.resolution),
+        confidence: info.confidence,
+    }
+}
+
 fn log_critical(cluster: &AnalyzedCluster, reason: Reason, reason_str: &str) {
     let name = cluster.name();
     match reason {
@@ -332,12 +362,16 @@ fn log_critical(cluster: &AnalyzedCluster, reason: Reason, reason_str: &str) {
             let Some(ClusterVerdict::SplitBrain(info)) = cluster.verdict.cluster_verdict() else {
                 unreachable!("Reason::SplitBrain implies ClusterVerdict::SplitBrain");
             };
+            let event = split_brain_event(info);
             tracing::error!(
                 cluster = %name,
                 reason = %reason_str,
-                true_primary = %info.true_primary,
-                stale_primaries = ?info.stale_primaries,
-                resolution = ?info.resolution,
+                true_primary = event.true_primary.map(tracing::field::display),
+                stale_primaries = event.stale_primaries.map(tracing::field::debug),
+                candidates = event.candidates.as_ref().map(tracing::field::debug),
+                resolution = event.resolution,
+                resolution_detail = event.resolution_detail.map(tracing::field::debug),
+                confidence = ?event.confidence,
                 "SPLIT BRAIN DETECTED"
             );
         }
@@ -781,8 +815,43 @@ fn split_brain_reason(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> (String,
         Confidence::Conflicting => format!("CONFLICTING/{}", format_resolution(info, nodes)),
         Confidence::BestEffort => format_resolution(info, nodes),
     };
-    let details = serde_json::to_string(info).unwrap_or_else(|_| "{}".to_owned());
-    (short, details)
+    (short, split_brain_details(info))
+}
+
+/// `SplitBrainInfo` with the label withheld: the same keys in the same order,
+/// plus `candidates` in name order.
+#[derive(serde::Serialize)]
+struct UndesignatedSplitBrain<'a> {
+    true_primary: Option<&'a str>,
+    stale_primaries: [&'a str; 0],
+    candidates: Vec<&'a String>,
+    resolution: &'a SplitBrainResolution,
+    confidence: Confidence,
+    findings: &'a [SplitBrainFinding],
+}
+
+fn split_brain_details(info: &SplitBrainInfo) -> String {
+    let details = if info.designates_primary() {
+        serde_json::to_string(info)
+    } else {
+        // Every field is named so that a new one fails to compile here.
+        let SplitBrainInfo {
+            true_primary,
+            stale_primaries,
+            resolution,
+            confidence,
+            findings,
+        } = info;
+        serde_json::to_string(&UndesignatedSplitBrain {
+            true_primary: None,
+            stale_primaries: [],
+            candidates: candidates_in_name_order(true_primary, stale_primaries),
+            resolution,
+            confidence: *confidence,
+            findings,
+        })
+    };
+    details.unwrap_or_else(|_| "{}".to_owned())
 }
 
 /// Names the sanity gate that failed or, with every gate passed, the replication
@@ -1079,6 +1148,8 @@ fn group_connections_by_identity(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use crate::{
         errors::DbErrorKind,
         v2::{
@@ -1673,7 +1744,7 @@ mod tests {
 
         assert!(
             table.contains(
-                "CRITICAL dev-pg-app001 db001@sto1 vs db002@sto2 -        -   \
+                "CRITICAL dev-pg-app001 ? db001@sto1/db002@sto2 -        -   \
                  REFUSE/SplitBrain: primary health check failed on db002@sto2 (query failed); \
                  cannot resolve"
             ),
@@ -2725,7 +2796,7 @@ mod tests {
 
     const REFUSE_THREE_PRIMARIES: &str =
         "REFUSE/SplitBrain: 3 primaries (db001@sto1, db002@sto2, db003@sto3); cannot resolve";
-    const ALL_THREE_AS_PRIMARY: &str = "db001@sto1 vs db002@sto2,db003@sto3";
+    const ALL_THREE_AS_PRIMARY: &str = "? db001@sto1/db002@sto2/db003@sto3";
 
     #[rstest::rstest]
     #[case::two_highest_one_lower([12, 12, 11])]
@@ -2752,8 +2823,9 @@ mod tests {
         assert_eq!(
             details_of(&view),
             serde_json::json!({
-                "true_primary": DB001,
-                "stale_primaries": [DB002, DB003],
+                "true_primary": null,
+                "stale_primaries": [],
+                "candidates": [DB001, DB002, DB003],
                 "resolution": "Indeterminate",
                 "confidence": "Refuse",
                 "findings": [{ "TooManyPrimaries": { "primaries": [DB001, DB002, DB003] } }]
@@ -3096,5 +3168,454 @@ mod tests {
             details_of(&primary_unread),
             serde_json::json!({ "node": DB001, "cause": "QueryFailed" })
         );
+    }
+
+    /// db001 and db002 both on TL 12 with no follower; db003 unreachable.
+    fn equal_timelines_without_followers() -> Vec<AnalyzedNode> {
+        vec![
+            candidate_on(1, 12, PrimaryHealthBuilder::new()),
+            candidate_on(2, 12, PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        ]
+    }
+
+    /// The fallthrough guard refuses: db003 last streamed from db001 past the fork.
+    fn refused_by_the_fallthrough_guard() -> Vec<AnalyzedNode> {
+        vec![
+            lower_timeline_primary(
+                PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+            ),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(db003_stale_on_db001().with_flushed_lsn(PAST_THE_FORK)),
+        ]
+    }
+
+    /// db002 on TL 12 with db003 as its gated follower; db001 on TL 11 with
+    /// `db001_health`.
+    fn db003_following_db002(db001_health: PrimaryHealthBuilder) -> Vec<AnalyzedNode> {
+        vec![
+            lower_timeline_primary(db001_health),
+            higher_timeline_primary(
+                PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+            ),
+            db003_replica(
+                ReplicaHealthBuilder::new()
+                    .with_timeline(12)
+                    .with_sender_host(&db002_ip()),
+            ),
+        ]
+    }
+
+    /// A `Both` result a sanity gate refuses: the label is db002, second by name.
+    fn resolved_then_refused_by_a_sanity_gate() -> Vec<AnalyzedNode> {
+        db003_following_db002(PrimaryHealthBuilder::new().with_synchronous_commit("off"))
+    }
+
+    fn designated_higher_timeline_with_follower() -> Vec<AnalyzedNode> {
+        db003_following_db002(PrimaryHealthBuilder::new())
+    }
+
+    /// Every surface a split brain is reported on, as an operator or script reads it.
+    #[derive(Debug, PartialEq)]
+    struct Surfaces {
+        primary_plain: String,
+        primary_sigils: String,
+        replicas_plain: String,
+        replicas_sigils: String,
+        csv_row: String,
+        details_json: String,
+        log_event: BTreeMap<String, String>,
+    }
+
+    fn surfaces(nodes: Vec<AnalyzedNode>) -> Surfaces {
+        let health = analyze_cluster(
+            ClusterBuilder::new("dev-pg-app001")
+                .with_nodes(nodes)
+                .build(),
+        );
+        let Some(ClusterVerdict::SplitBrain(info)) = health.cluster().verdict.cluster_verdict()
+        else {
+            panic!("expected a SplitBrain cluster verdict, got {health:?}");
+        };
+        let view = build_cluster_view(&health);
+
+        Surfaces {
+            primary_plain: view.primary_content(RenderMode::Plain),
+            primary_sigils: view.primary_content(RenderMode::WithSigils),
+            replicas_plain: view.replicas_content(RenderMode::Plain),
+            replicas_sigils: view.replicas_content(RenderMode::WithSigils),
+            csv_row: crate::v2::writer::csv::format_row(&view),
+            details_json: view.reason.details_json.clone(),
+            log_event: emitted_fields(&split_brain_event(info)),
+        }
+    }
+
+    /// The fields the event carries, each as the log line prints it.
+    fn emitted_fields(event: &SplitBrainEvent<'_>) -> BTreeMap<String, String> {
+        [
+            ("true_primary", event.true_primary.map(str::to_owned)),
+            (
+                "stale_primaries",
+                event.stale_primaries.map(|stale| format!("{stale:?}")),
+            ),
+            (
+                "candidates",
+                event.candidates.as_ref().map(|c| format!("{c:?}")),
+            ),
+            ("resolution", Some(event.resolution.to_owned())),
+            (
+                "resolution_detail",
+                event.resolution_detail.map(|detail| format!("{detail:?}")),
+            ),
+            ("confidence", Some(format!("{:?}", event.confidence))),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+        .collect()
+    }
+
+    fn log_event(fields: &[(&str, &str)]) -> BTreeMap<String, String> {
+        fields
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// `template` with `<db001>`..`<db003>` replaced by the full node names.
+    fn details_json(template: &str) -> String {
+        template
+            .replace("<db001>", DB001)
+            .replace("<db002>", DB002)
+            .replace("<db003>", DB003)
+    }
+
+    fn csv_quoted(details_json: &str) -> String {
+        details_json.replace('"', "\"\"")
+    }
+
+    fn assert_same_in_reversed_node_order(nodes: fn() -> Vec<AnalyzedNode>, expected: &Surfaces) {
+        let mut reversed = nodes();
+        reversed.reverse();
+
+        assert_eq!(&surfaces(nodes()), expected);
+        assert_eq!(&surfaces(reversed), expected);
+    }
+
+    const QUORUM_UNSATISFIED_ON_DB001: &str =
+        r#"{"PrimaryQuorumUnsatisfied":{"primary":"<db001>","required":1,"observed":0}}"#;
+    const QUORUM_UNSATISFIED_ON_DB002: &str =
+        r#"{"PrimaryQuorumUnsatisfied":{"primary":"<db002>","required":1,"observed":0}}"#;
+    const DB003_FLUSHING_FOR_DB002: &str =
+        r#"{"BidirectionalFlushingConfirmed":{"primary":"<db002>","replica":"<db003>"}}"#;
+    const BOTH_FOLLOWED_BY_DB003: &str = r#"{"Both":{"true_primary_timeline":12,"stale_timeline":11,"replicas_following_true":["<db003>"],"fork_lsn":"48F/70000000"}}"#;
+
+    #[test]
+    fn equal_timelines_without_followers_names_both_candidates_on_every_surface() {
+        const REASON: &str =
+            "CONFLICTING/SplitBrain: cannot determine true primary (insufficient evidence)";
+        let details = details_json(&format!(
+            r#"{{"true_primary":null,"stale_primaries":[],"candidates":["<db001>","<db002>"],"resolution":"Indeterminate","confidence":"Conflicting","findings":[{QUORUM_UNSATISFIED_ON_DB001},{QUORUM_UNSATISFIED_ON_DB002}]}}"#
+        ));
+
+        assert_same_in_reversed_node_order(
+            equal_timelines_without_followers,
+            &Surfaces {
+                primary_plain: "? db001@sto1/db002@sto2".to_owned(),
+                primary_sigils: "? db001@sto1/db002@sto2".to_owned(),
+                replicas_plain: "-".to_owned(),
+                replicas_sigils: "-".to_owned(),
+                csv_row: format!(
+                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2,-,,{REASON},\"{}\"",
+                    csv_quoted(&details)
+                ),
+                log_event: log_event(&[
+                    ("candidates", &format!("[{DB001:?}, {DB002:?}]")),
+                    ("resolution", "Indeterminate"),
+                    ("confidence", "Conflicting"),
+                ]),
+                details_json: details,
+            },
+        );
+    }
+
+    #[test]
+    fn fallthrough_guard_refusal_names_both_candidates_on_every_surface() {
+        const REASON: &str = "REFUSE/SplitBrain: db003@sto3 holds WAL up to 48F/70000028 on \
+                              TL=11, past the fork at 48F/70000000; acknowledged writes may \
+                              exist only on TL=11; db001@sto1 reports db003@sto3 streaming, \
+                              unconfirmed from the replica side; cannot resolve";
+        let db001_row =
+            serde_json::to_string(&unconfirmed_row(&refused_by_the_fallthrough_guard()[0]))
+                .unwrap();
+        let details = details_json(&format!(
+            r#"{{"true_primary":null,"stale_primaries":[],"candidates":["<db001>","<db002>"],"resolution":"Indeterminate","confidence":"Refuse","findings":[{{"ReplicaWalReceiverStale":{{"replica":"<db003>","claimed_sender":"<db001>"}}}},{QUORUM_UNSATISFIED_ON_DB001},{QUORUM_UNSATISFIED_ON_DB002},{{"DivergentReplicaWal":{{"replica_node":"<db003>","replica_received_tli":11,"replica_flushed_lsn":"48F/70000028","fork_tli":11,"fork_lsn":"48F/70000000"}}}},{db001_row}]}}"#
+        ));
+
+        assert_same_in_reversed_node_order(
+            refused_by_the_fallthrough_guard,
+            &Surfaces {
+                primary_plain: "? db001@sto1/db002@sto2".to_owned(),
+                primary_sigils: "? db001@sto1\u{b9}\u{b9}/db002@sto2\u{b9}\u{b2}".to_owned(),
+                replicas_plain: "-".to_owned(),
+                replicas_sigils: "-".to_owned(),
+                csv_row: format!(
+                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2,-,,{REASON},\"{}\"",
+                    csv_quoted(&details)
+                ),
+                log_event: log_event(&[
+                    ("candidates", &format!("[{DB001:?}, {DB002:?}]")),
+                    ("resolution", "Indeterminate"),
+                    ("confidence", "Refuse"),
+                ]),
+                details_json: details,
+            },
+        );
+    }
+
+    #[test]
+    fn three_primaries_refusal_names_all_three_candidates_on_every_surface() {
+        let details = details_json(
+            r#"{"true_primary":null,"stale_primaries":[],"candidates":["<db001>","<db002>","<db003>"],"resolution":"Indeterminate","confidence":"Refuse","findings":[{"TooManyPrimaries":{"primaries":["<db001>","<db002>","<db003>"]}}]}"#,
+        );
+
+        assert_same_in_reversed_node_order(
+            || three_primaries([13, 12, 11]),
+            &Surfaces {
+                primary_plain: "? db001@sto1/db002@sto2/db003@sto3".to_owned(),
+                primary_sigils: "? db001@sto1\u{b9}\u{b3}/db002@sto2\u{b9}\u{b2}/\
+                                 db003@sto3\u{b9}\u{b9}"
+                    .to_owned(),
+                replicas_plain: "-".to_owned(),
+                replicas_sigils: "-".to_owned(),
+                csv_row: format!(
+                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2/db003@sto3,-,,\
+                     {REFUSE_THREE_PRIMARIES},\"{}\"",
+                    csv_quoted(&details)
+                ),
+                log_event: log_event(&[
+                    ("candidates", &format!("[{DB001:?}, {DB002:?}, {DB003:?}]")),
+                    ("resolution", "Indeterminate"),
+                    ("confidence", "Refuse"),
+                ]),
+                details_json: details,
+            },
+        );
+    }
+
+    #[test]
+    fn sanity_gate_refusal_of_a_resolved_result_withholds_the_pick_on_every_surface() {
+        const REASON: &str = "REFUSE/SplitBrain: synchronous_commit=off on \
+                              dev-pg-app001-db001.sto1.example.com";
+        let details = details_json(&format!(
+            r#"{{"true_primary":null,"stale_primaries":[],"candidates":["<db001>","<db002>"],"resolution":{BOTH_FOLLOWED_BY_DB003},"confidence":"Refuse","findings":[{{"SynchronousCommitWeakened":{{"primary":"<db001>","value":"off"}}}},{DB003_FLUSHING_FOR_DB002},{QUORUM_UNSATISFIED_ON_DB001}]}}"#
+        ));
+
+        assert_same_in_reversed_node_order(
+            resolved_then_refused_by_a_sanity_gate,
+            &Surfaces {
+                primary_plain: "? db001@sto1/db002@sto2".to_owned(),
+                primary_sigils: "? db001@sto1\u{b9}\u{b9}/db002@sto2\u{b9}\u{b2}".to_owned(),
+                replicas_plain: "db003@sto3->?".to_owned(),
+                replicas_sigils: "db003@sto3->?".to_owned(),
+                csv_row: format!(
+                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2,db003@sto3->?,,{REASON},\"{}\"",
+                    csv_quoted(&details)
+                ),
+                log_event: log_event(&[
+                    ("candidates", &format!("[{DB001:?}, {DB002:?}]")),
+                    ("resolution", "Both"),
+                    ("confidence", "Refuse"),
+                ]),
+                details_json: details,
+            },
+        );
+    }
+
+    #[test]
+    fn refused_replica_following_on_equal_timelines_withholds_the_pick() {
+        let nodes = || {
+            vec![
+                candidate_on(
+                    1,
+                    12,
+                    PrimaryHealthBuilder::new().with_synchronous_commit("off"),
+                ),
+                candidate_on(
+                    2,
+                    12,
+                    PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+                ),
+                db003_replica(
+                    ReplicaHealthBuilder::new()
+                        .with_timeline(12)
+                        .with_sender_host(&db002_ip()),
+                ),
+            ]
+        };
+        let mut reversed = nodes();
+        reversed.reverse();
+
+        for nodes in [nodes(), reversed] {
+            let health = analyze_cluster(
+                ClusterBuilder::new("dev-pg-app001")
+                    .with_nodes(nodes)
+                    .build(),
+            );
+            let Some(ClusterVerdict::SplitBrain(info)) = health.cluster().verdict.cluster_verdict()
+            else {
+                panic!("expected a SplitBrain cluster verdict, got {health:?}");
+            };
+            assert_eq!(
+                info.resolution,
+                SplitBrainResolution::ReplicaFollowing {
+                    replicas_following_true: vec![DB003.to_owned()],
+                }
+            );
+            assert_eq!(info.confidence, Confidence::Refuse);
+            assert_eq!(info.true_primary, DB002);
+
+            let view = build_cluster_view(&health);
+
+            for mode in [RenderMode::Plain, RenderMode::WithSigils] {
+                assert_eq!(view.primary_content(mode), "? db001@sto1/db002@sto2");
+                assert_eq!(view.replicas_content(mode), "db003@sto3->?");
+            }
+        }
+    }
+
+    #[test]
+    fn designated_result_keeps_the_pick_on_every_surface() {
+        const REASON: &str = "SplitBrain: keep db002@sto2 (TL=12, has quorum), \
+                              demote db001@sto1 (TL=11, quorum unsatisfied)";
+        let details = details_json(&format!(
+            r#"{{"true_primary":"<db002>","stale_primaries":["<db001>"],"resolution":{BOTH_FOLLOWED_BY_DB003},"confidence":"BestEffort","findings":[{DB003_FLUSHING_FOR_DB002},{QUORUM_UNSATISFIED_ON_DB001}]}}"#
+        ));
+
+        assert_same_in_reversed_node_order(
+            designated_higher_timeline_with_follower,
+            &Surfaces {
+                primary_plain: "db002@sto2 vs db001@sto1".to_owned(),
+                primary_sigils: "db002@sto2\u{b9}\u{b2} vs db001@sto1\u{b9}\u{b9}".to_owned(),
+                replicas_plain: "db003@sto3->db002@sto2".to_owned(),
+                replicas_sigils: "db003@sto3->db002@sto2".to_owned(),
+                csv_row: format!(
+                    "CRITICAL,dev-pg-app001,db002@sto2 vs db001@sto1,db003@sto3->db002@sto2,,\
+                     {REASON},\"{}\"",
+                    csv_quoted(&details)
+                ),
+                log_event: log_event(&[
+                    ("true_primary", DB002),
+                    ("stale_primaries", &format!("[{DB001:?}]")),
+                    ("resolution", "Both"),
+                    (
+                        "resolution_detail",
+                        &format!(
+                            "Both {{ true_primary_timeline: 12, stale_timeline: 11, \
+                             replicas_following_true: [{DB003:?}], fork_lsn: Some({FORK_LSN:?}) }}"
+                        ),
+                    ),
+                    ("confidence", "BestEffort"),
+                ]),
+                details_json: details,
+            },
+        );
+    }
+
+    fn every_resolution() -> Vec<SplitBrainResolution> {
+        let replicas_following_true = vec![DB003.to_owned()];
+        vec![
+            SplitBrainResolution::HigherTimeline {
+                true_primary_timeline: 12,
+                stale_timeline: 11,
+                fork_lsn: None,
+            },
+            SplitBrainResolution::ReplicaFollowing {
+                replicas_following_true: replicas_following_true.clone(),
+            },
+            SplitBrainResolution::Both {
+                true_primary_timeline: 12,
+                stale_timeline: 11,
+                replicas_following_true: replicas_following_true.clone(),
+                fork_lsn: None,
+            },
+            SplitBrainResolution::LowerTimelineHasQuorum {
+                true_primary_timeline: 11,
+                stale_timeline: 12,
+                replicas_following_true,
+                fork_lsn: None,
+            },
+            SplitBrainResolution::Indeterminate,
+        ]
+    }
+
+    /// What the row and the details show for `info`, in both render modes.
+    fn rendered(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> Vec<String> {
+        let (primary, replicas) = split_brain_views(info, nodes);
+        vec![
+            primary.render(RenderMode::Plain),
+            primary.render(RenderMode::WithSigils),
+            replicas.render(RenderMode::Plain),
+            replicas.render(RenderMode::WithSigils),
+            split_brain_details(info),
+        ]
+    }
+
+    #[test]
+    fn undesignated_output_does_not_depend_on_which_candidate_carries_the_label() {
+        use strum::IntoEnumIterator as _;
+
+        let nodes = three_primaries([13, 12, 11]);
+        let candidates = [DB001, DB002, DB003];
+        let mut undesignated = 0;
+
+        for candidate_count in [2, 3] {
+            let candidates = &candidates[..candidate_count];
+            for resolution in every_resolution() {
+                for confidence in Confidence::iter() {
+                    let labelled = |label: &str| SplitBrainInfo {
+                        true_primary: label.to_owned(),
+                        stale_primaries: candidates
+                            .iter()
+                            .rev()
+                            .filter(|candidate| **candidate != label)
+                            .map(|candidate| (*candidate).to_owned())
+                            .collect(),
+                        resolution: resolution.clone(),
+                        confidence,
+                        findings: Vec::new(),
+                    };
+                    if labelled(DB001).designates_primary() {
+                        continue;
+                    }
+                    undesignated += 1;
+
+                    let expected = rendered(&labelled(DB001), &nodes);
+                    let names: Vec<String> = candidates
+                        .iter()
+                        .map(|candidate| extract_db_number(candidate))
+                        .collect();
+                    assert_eq!(expected[0], format!("? {}", names.join("/")));
+                    assert!(expected[1].starts_with("? db001@sto1"), "{expected:?}");
+                    assert!(!expected[2].contains("->db"), "{expected:?}");
+                    assert!(!expected[3].contains("->db"), "{expected:?}");
+                    let details: serde_json::Value = serde_json::from_str(&expected[4]).unwrap();
+                    assert_eq!(details["true_primary"], serde_json::Value::Null);
+                    assert_eq!(details["stale_primaries"], serde_json::json!([]));
+                    assert_eq!(details["candidates"], serde_json::json!(candidates));
+
+                    for label in candidates {
+                        assert_eq!(
+                            rendered(&labelled(label), &nodes),
+                            expected,
+                            "label on {label}, {resolution:?}, {confidence:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Indeterminate at each of the three confidences plus four resolved
+        // variants refused, for two and for three candidates.
+        assert_eq!(undesignated, 14);
     }
 }
