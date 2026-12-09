@@ -806,6 +806,15 @@ fn format_refuse(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
             SplitBrainFinding::PrimaryHealthUnavailable { .. } => {
                 Some(format_primary_health_unavailable(info))
             }
+            SplitBrainFinding::TooManyPrimaries { primaries } => Some(format!(
+                "{} primaries ({}); cannot resolve",
+                primaries.len(),
+                primaries
+                    .iter()
+                    .map(|primary| extract_db_number(primary))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
             SplitBrainFinding::UnexpectedNodeCount { node_count } => {
                 let count = node_count_phrase(*node_count);
                 Some(if unread_primaries(info).is_empty() {
@@ -914,7 +923,8 @@ fn unconfirmed_replication_evidence(info: &SplitBrainInfo, nodes: &[AnalyzedNode
             | SplitBrainFinding::ReplicaInCatchup(_)
             | SplitBrainFinding::PrimaryQuorumUnsatisfied { .. }
             | SplitBrainFinding::PrimaryHealthUnavailable { .. }
-            | SplitBrainFinding::UnexpectedNodeCount { .. } => None,
+            | SplitBrainFinding::UnexpectedNodeCount { .. }
+            | SplitBrainFinding::TooManyPrimaries { .. } => None,
         })
         .collect()
 }
@@ -971,9 +981,26 @@ fn node_with_cause(node: &str, cause: Option<DbErrorKind>) -> String {
 fn format_resolution(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
     let true_primary = extract_db_number(&info.true_primary);
     let true_quorum = quorum_clause(info, &info.true_primary);
-    let stale_name = info.stale_primaries.first().map_or("", String::as_str);
-    let stale = extract_db_number(stale_name);
-    let stale_quorum = quorum_clause(info, stale_name);
+    // A resolution carries one stale timeline, which describes a lone stale node.
+    // Several stale nodes each show only a timeline they reported themselves.
+    let lone_stale = info.stale_primaries.len() == 1;
+    let stale_with = |stale_timeline: Option<i32>| {
+        info.stale_primaries
+            .iter()
+            .map(|stale| {
+                let name = extract_db_number(stale);
+                let quorum = quorum_clause(info, stale);
+                let timeline = stale_timeline.and_then(|tl| {
+                    find_node_timeline(stale, nodes).or_else(|| lone_stale.then_some(tl))
+                });
+                match timeline {
+                    Some(tl) => format!("{name} (TL={tl}, {quorum})"),
+                    None => format!("{name} ({quorum})"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
 
     match &info.resolution {
         SplitBrainResolution::Both {
@@ -982,7 +1009,8 @@ fn format_resolution(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
             ..
         } => format!(
             "SplitBrain: keep {true_primary} (TL={true_primary_timeline}, {true_quorum}), \
-             demote {stale} (TL={stale_timeline}, {stale_quorum})"
+             demote {}",
+            stale_with(Some(*stale_timeline))
         ),
         SplitBrainResolution::LowerTimelineHasQuorum {
             true_primary_timeline,
@@ -990,7 +1018,8 @@ fn format_resolution(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
             ..
         } => format!(
             "SplitBrain: keep {true_primary} (lower TL={true_primary_timeline}, {true_quorum}), \
-             fence {stale} (TL={stale_timeline}, {stale_quorum})"
+             fence {}",
+            stale_with(Some(*stale_timeline))
         ),
         SplitBrainResolution::HigherTimeline {
             true_primary_timeline,
@@ -1005,12 +1034,13 @@ fn format_resolution(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
             };
             format!(
                 "SplitBrain: keep {true_primary} (TL={true_primary_timeline}, {true_quorum}), \
-                 demote {stale} (TL={stale_timeline}, {stale_quorum}); {replicas}"
+                 demote {}; {replicas}",
+                stale_with(Some(*stale_timeline))
             )
         }
         SplitBrainResolution::ReplicaFollowing { .. } => format!(
-            "SplitBrain: keep {true_primary} ({true_quorum}), demote {stale} ({stale_quorum}); \
-             same TL"
+            "SplitBrain: keep {true_primary} ({true_quorum}), demote {}; same TL",
+            stale_with(None)
         ),
         SplitBrainResolution::Indeterminate => {
             "SplitBrain: cannot determine true primary (insufficient evidence)".to_owned()
@@ -2652,6 +2682,208 @@ mod tests {
             "CONFLICTING/SplitBrain: keep db002@sto2 (TL=12, quorum unsatisfied), demote \
              db001@sto1 (TL=11, quorum unsatisfied); db003@sto3 streaming from db002@sto2, \
              unconfirmed by db002@sto2"
+        );
+    }
+
+    /// db001, db002 and db003 as primaries on the given timelines, each naming the
+    /// other two as its standbys.
+    fn three_primaries(timelines: [i32; 3]) -> Vec<AnalyzedNode> {
+        let standbys = [
+            "ANY 1 ( dev_pg_app001_db002, dev_pg_app001_db003 )",
+            "ANY 1 ( dev_pg_app001_db001, dev_pg_app001_db003 )",
+            "ANY 1 ( dev_pg_app001_db001, dev_pg_app001_db002 )",
+        ];
+        [DB001, DB002, DB003]
+            .into_iter()
+            .zip(1..)
+            .zip(timelines.into_iter().zip(standbys))
+            .map(|((name, id), (timeline, standbys))| {
+                NodeBuilder::new(name)
+                    .with_id(id)
+                    .with_primary(
+                        PrimaryHealthBuilder::new()
+                            .with_timeline(timeline)
+                            .with_synchronous_standby_names(standbys)
+                            .build(),
+                    )
+                    .build()
+            })
+            .collect()
+    }
+
+    fn refused_three_primaries() -> SplitBrainInfo {
+        SplitBrainInfo {
+            true_primary: DB001.to_owned(),
+            stale_primaries: vec![DB002.to_owned(), DB003.to_owned()],
+            resolution: SplitBrainResolution::Indeterminate,
+            confidence: Confidence::Refuse,
+            findings: vec![SplitBrainFinding::TooManyPrimaries {
+                primaries: vec![DB001.to_owned(), DB002.to_owned(), DB003.to_owned()],
+            }],
+        }
+    }
+
+    const REFUSE_THREE_PRIMARIES: &str =
+        "REFUSE/SplitBrain: 3 primaries (db001@sto1, db002@sto2, db003@sto3); cannot resolve";
+    const ALL_THREE_AS_PRIMARY: &str = "db001@sto1 vs db002@sto2,db003@sto3";
+
+    #[rstest::rstest]
+    #[case::two_highest_one_lower([12, 12, 11])]
+    #[case::three_distinct([13, 12, 11])]
+    #[case::all_equal([12, 12, 12])]
+    #[case::one_highest_two_lower([12, 11, 11])]
+    #[case::highest_on_last_name([11, 12, 13])]
+    fn three_primaries_are_refused_naming_all_three(#[case] timelines: [i32; 3]) {
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(three_primaries(timelines))
+            .build();
+        let health = analyze_cluster(cluster);
+
+        let view = build_cluster_view(&health);
+
+        assert_eq!(
+            health.cluster().verdict.cluster_verdict(),
+            Some(&ClusterVerdict::SplitBrain(refused_three_primaries()))
+        );
+        assert!(matches!(view.status, Status::Critical));
+        assert_eq!(view.reason.short, REFUSE_THREE_PRIMARIES);
+        assert_eq!(view.primary.render(RenderMode::Plain), ALL_THREE_AS_PRIMARY);
+        assert_eq!(view.replicas.render(RenderMode::Plain), "-");
+        assert_eq!(
+            details_of(&view),
+            serde_json::json!({
+                "true_primary": DB001,
+                "stale_primaries": [DB002, DB003],
+                "resolution": "Indeterminate",
+                "confidence": "Refuse",
+                "findings": [{ "TooManyPrimaries": { "primaries": [DB001, DB002, DB003] } }]
+            })
+        );
+    }
+
+    #[rstest::rstest]
+    #[case([0, 1, 2])]
+    #[case([0, 2, 1])]
+    #[case([1, 0, 2])]
+    #[case([1, 2, 0])]
+    #[case([2, 0, 1])]
+    #[case([2, 1, 0])]
+    fn three_primaries_refusal_is_the_same_in_any_node_order(#[case] order: [usize; 3]) {
+        let nodes = three_primaries([13, 12, 11]);
+        let shuffled = order.into_iter().map(|i| nodes[i].clone()).collect();
+
+        let (info, short) = resolve_split_nodes(shuffled);
+
+        assert_eq!(info, refused_three_primaries());
+        assert_eq!(short, REFUSE_THREE_PRIMARIES);
+    }
+
+    #[test]
+    fn two_primaries_and_an_unread_primary_row_lists_all_three() {
+        let mut nodes = three_primaries([12, 11, 11]);
+        nodes[2] = failed_node(
+            3,
+            DB003,
+            Role::UnknownPrimary,
+            Some(DbErrorKind::QueryFailed),
+        );
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(nodes)
+            .build();
+
+        let view = build_cluster_view(&analyze_cluster(cluster));
+
+        assert_eq!(view.primary.render(RenderMode::Plain), ALL_THREE_AS_PRIMARY);
+        assert_eq!(
+            view.reason.short,
+            "REFUSE/SplitBrain: primary health check failed on db003@sto3 (query failed); \
+             cannot resolve"
+        );
+    }
+
+    /// A result the resolver no longer produces: db001 kept over two stale primaries.
+    fn kept_over_two_stale(resolution: SplitBrainResolution) -> SplitBrainInfo {
+        SplitBrainInfo {
+            true_primary: DB001.to_owned(),
+            stale_primaries: vec![DB002.to_owned(), DB003.to_owned()],
+            resolution,
+            confidence: Confidence::Conflicting,
+            findings: vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                quorum_unsatisfied(DB003),
+            ],
+        }
+    }
+
+    #[test]
+    fn higher_timeline_with_two_stale_primaries_names_both_with_their_own_timelines() {
+        let info = kept_over_two_stale(SplitBrainResolution::HigherTimeline {
+            true_primary_timeline: 13,
+            stale_timeline: 12,
+            fork_lsn: None,
+        });
+
+        let (short, _) = split_brain_reason(&info, &three_primaries([13, 12, 11]));
+
+        assert_eq!(
+            short,
+            "CONFLICTING/SplitBrain: keep db001@sto1 (TL=13, quorum unsatisfied), demote \
+             db002@sto2 (TL=12, quorum unsatisfied), db003@sto3 (TL=11, quorum unsatisfied); \
+             no replica observed streaming"
+        );
+    }
+
+    #[test]
+    fn lone_stale_primary_with_no_timeline_of_its_own_shows_the_resolution_timeline() {
+        let mut info = kept_over_two_stale(SplitBrainResolution::HigherTimeline {
+            true_primary_timeline: 13,
+            stale_timeline: 12,
+            fork_lsn: None,
+        });
+        info.stale_primaries.truncate(1);
+
+        let (short, _) = split_brain_reason(&info, &[]);
+
+        assert_eq!(
+            short,
+            "CONFLICTING/SplitBrain: keep db001@sto1 (TL=13, quorum unsatisfied), demote \
+             db002@sto2 (TL=12, quorum unsatisfied); no replica observed streaming"
+        );
+    }
+
+    #[test]
+    fn several_stale_primaries_with_no_timeline_of_their_own_show_none() {
+        let info = kept_over_two_stale(SplitBrainResolution::HigherTimeline {
+            true_primary_timeline: 13,
+            stale_timeline: 12,
+            fork_lsn: None,
+        });
+
+        let (short, _) = split_brain_reason(&info, &[]);
+
+        assert_eq!(
+            short,
+            "CONFLICTING/SplitBrain: keep db001@sto1 (TL=13, quorum unsatisfied), demote \
+             db002@sto2 (quorum unsatisfied), db003@sto3 (quorum unsatisfied); \
+             no replica observed streaming"
+        );
+    }
+
+    #[test]
+    fn replica_following_with_two_stale_primaries_names_both() {
+        let mut info = kept_over_two_stale(SplitBrainResolution::ReplicaFollowing {
+            replicas_following_true: vec![],
+        });
+        info.confidence = Confidence::BestEffort;
+        info.findings.remove(0);
+
+        let (short, _) = split_brain_reason(&info, &[]);
+
+        assert_eq!(
+            short,
+            "SplitBrain: keep db001@sto1 (has quorum), demote db002@sto2 (quorum unsatisfied), \
+             db003@sto3 (quorum unsatisfied); same TL"
         );
     }
 

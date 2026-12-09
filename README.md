@@ -288,7 +288,7 @@ Watch mode rescans the clusters that were unhealthy in the previous scan and end
 
 ### Critical 🚨
 - **NoPrimary**: No primary node found
-- **SplitBrain**: Multiple primaries detected. A node that reports itself as primary and then fails its health check counts as one; the verdict is then `REFUSE/SplitBrain` and names that node
+- **SplitBrain**: Multiple primaries detected. A node that reports itself as primary and then fails its health check counts as one; the verdict is then `REFUSE/SplitBrain` and names that node. More than two primaries are never compared; the verdict names all of them (`REFUSE/SplitBrain: 3 primaries (db001@sto1, db002@sto2, db003@sto3); cannot resolve`)
 - **WritesBlocked**: Primary with sync_commit=on but no replicas
 - **WritesUnprotected**: Primary with sync_commit=off and no replicas
 - **ArchiveFailure**: WAL archiving is enabled but has never successfully archived
