@@ -59,8 +59,9 @@ pub enum SplitBrainResolution {
     },
     /// Cannot determine true primary - timelines equal with no replica evidence,
     /// a candidate primary's health check failed, the cluster does not have
-    /// the expected number of nodes, or the timelines differ and unconfirmed
-    /// replication evidence contradicts keeping the higher one.
+    /// the expected number of nodes, more than two nodes claim primary, or the
+    /// timelines differ and unconfirmed replication evidence contradicts keeping
+    /// the higher one.
     Indeterminate,
 }
 
@@ -176,6 +177,12 @@ pub enum SplitBrainFinding {
     UnexpectedNodeCount {
         node_count: usize,
     },
+    /// More than two nodes are primaries with health data. The resolution rules
+    /// weigh one primary against one other, and such verdicts do not combine into
+    /// one over three, so no winner is picked. `primaries` is in name order.
+    TooManyPrimaries {
+        primaries: Vec<NodeName>,
+    },
 }
 
 #[derive(Debug, Serialize, Clone, Eq, PartialEq)]
@@ -199,6 +206,10 @@ impl ReplicationLink {
 /// 1. Compare timelines - higher timeline = more recent promotion
 /// 2. Check which primary the replicas are streaming from (`received_tli`)
 /// 3. If both agree, high confidence. If they disagree, prefer replica evidence.
+///
+/// The strategy compares two primaries. With more than two the result is
+/// `Indeterminate` with a `TooManyPrimaries` finding and every candidate listed;
+/// `true_primary` is the first by name and carries no evidence.
 pub(super) fn resolve_split_brain(
     primaries: &[&AnalyzedNode],
     replicas: &[&AnalyzedNode],
@@ -213,6 +224,13 @@ pub(super) fn resolve_split_brain(
     let mut primaries = primaries.to_vec();
     primaries.sort_by(|a, b| a.node_name.cmp(&b.node_name));
     let primaries = primaries.as_slice();
+
+    if primaries.len() > 2 {
+        let finding = SplitBrainFinding::TooManyPrimaries {
+            primaries: primaries.iter().map(|p| p.node_name.clone()).collect(),
+        };
+        return refused(primaries, &[], vec![finding]);
+    }
 
     let timeline_info = extract_timeline_info(primaries);
 
@@ -537,6 +555,13 @@ fn determine_true_primary(
     replicas: &[&AnalyzedNode],
     mut findings: Vec<SplitBrainFinding>,
 ) -> SplitBrainInfo {
+    debug_assert_eq!(
+        timeline_info.primaries_with_highest_timeline.len()
+            + timeline_info.primaries_with_lower_timeline.len(),
+        2,
+        "determine_true_primary compares exactly 2 primaries"
+    );
+
     let mut split_brain_info = if timeline_info.primaries_with_highest_timeline.len() == 1
         && !timeline_info.primaries_with_lower_timeline.is_empty()
     {
@@ -585,7 +610,8 @@ fn determine_confidence_level(finding: &SplitBrainFinding, true_primary: &str) -
         | SplitBrainFinding::DivergentReplicaWal { .. }
         | SplitBrainFinding::ReplicaForkPositionUnknown { .. }
         | SplitBrainFinding::PrimaryHealthUnavailable { .. }
-        | SplitBrainFinding::UnexpectedNodeCount { .. } => Confidence::Refuse,
+        | SplitBrainFinding::UnexpectedNodeCount { .. }
+        | SplitBrainFinding::TooManyPrimaries { .. } => Confidence::Refuse,
         // A quorum-blocked primary cannot have ack'd writes. When it's a stale
         // primary, that's the proof behind the resolution -- benign. When it's
         // the primary we elected, we're keeping one that can't currently ack:
@@ -771,7 +797,8 @@ fn contradicts_timeline_pick(
         | SplitBrainFinding::ReplicaInCatchup(_)
         | SplitBrainFinding::PrimaryQuorumUnsatisfied { .. }
         | SplitBrainFinding::PrimaryHealthUnavailable { .. }
-        | SplitBrainFinding::UnexpectedNodeCount { .. } => false,
+        | SplitBrainFinding::UnexpectedNodeCount { .. }
+        | SplitBrainFinding::TooManyPrimaries { .. } => false,
     }
 }
 
@@ -1355,6 +1382,13 @@ mod tests {
         "db001",
         Confidence::Refuse
     )]
+    #[case::too_many_primaries(
+        SplitBrainFinding::TooManyPrimaries {
+            primaries: vec!["db001".to_owned(), "db002".to_owned(), "db003".to_owned()],
+        },
+        "db001",
+        Confidence::Refuse
+    )]
     fn finding_to_confidence(
         #[case] input: SplitBrainFinding,
         #[case] true_primary: &str,
@@ -1739,28 +1773,74 @@ mod tests {
     }
 
     #[test]
-    fn equal_timelines_three_primaries_one_has_follower() {
-        // Three-way split with equal timelines; kills the `len > 1 -> ==` mutant
-        // (which would only match exactly-2 cases).
+    fn three_primaries_are_refused_even_when_one_has_a_confirmed_follower() {
         let db1 = primary(1, "db001", IP_DB1, 13);
         let db2 = primary_with_followers(2, "db002", IP_DB2, 13, &["db004"]);
         let db3 = primary(3, "db003", IP_DB3, 13);
         let db4 = replica_following(4, "db004", IP_DB2, 13);
-        let primaries = vec![&db1, &db2, &db3];
-        let replicas = vec![&db4];
 
-        let info = resolve_split_brain(&primaries, &replicas);
+        let info = resolve_split_brain(&[&db3, &db1, &db2], &[&db4]);
 
-        assert_eq!(info.true_primary, "db002");
-        assert_eq!(info.stale_primaries.len(), 2);
-        assert!(info.stale_primaries.contains(&"db001".to_owned()));
-        assert!(info.stale_primaries.contains(&"db003".to_owned()));
         assert_eq!(
-            info.resolution,
-            SplitBrainResolution::ReplicaFollowing {
-                replicas_following_true: vec!["db004".to_owned()],
+            info,
+            SplitBrainInfo {
+                true_primary: "db001".to_owned(),
+                stale_primaries: vec!["db002".to_owned(), "db003".to_owned()],
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings: vec![SplitBrainFinding::TooManyPrimaries {
+                    primaries: vec!["db001".to_owned(), "db002".to_owned(), "db003".to_owned()],
+                }],
             }
         );
+    }
+
+    fn too_many_primaries() -> Vec<SplitBrainFinding> {
+        vec![SplitBrainFinding::TooManyPrimaries {
+            primaries: vec!["db001".to_owned(), "db002".to_owned(), "db003".to_owned()],
+        }]
+    }
+
+    #[test]
+    fn three_primaries_with_a_foreign_system_identifier_report_only_the_primary_count() {
+        let db1 = primary(1, "db001", IP_DB1, 12);
+        let db2 = primary(2, "db002", IP_DB2, 12);
+        let db3 = primary_with_health(
+            3,
+            "db003",
+            IP_DB3,
+            PrimaryHealthBuilder::new()
+                .with_timeline(11)
+                .with_synchronous_standby_names(&fleet_ssn("db003"))
+                .with_system_identifier("foreign")
+                .build(),
+        );
+
+        let info = resolve_split_brain(&[&db1, &db2, &db3], &[]);
+
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert_eq!(info.findings, too_many_primaries());
+    }
+
+    #[test]
+    fn three_primaries_with_synchronous_commit_off_report_only_the_primary_count() {
+        let db1 = primary(1, "db001", IP_DB1, 13);
+        let db2 = primary_with_health(
+            2,
+            "db002",
+            IP_DB2,
+            PrimaryHealthBuilder::new()
+                .with_timeline(12)
+                .with_synchronous_standby_names(&fleet_ssn("db002"))
+                .with_synchronous_commit("off")
+                .build(),
+        );
+        let db3 = primary(3, "db003", IP_DB3, 11);
+
+        let info = resolve_split_brain(&[&db1, &db2, &db3], &[]);
+
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert_eq!(info.findings, too_many_primaries());
     }
 
     #[test]
