@@ -5,11 +5,13 @@ use crate::{
     v2::{
         analyze::{
             AnalyzedCluster, ClusterHealth, ClusterVerdict, Confidence, NodeVerdict, Reason,
-            SplitBrainFinding, SplitBrainInfo, SplitBrainResolution, Verdict,
+            SplitBrainFinding, SplitBrainInfo, SplitBrainResolution, fleet_application_name,
         },
         cluster::EXPECTED_NODE_COUNT,
         scan::{
-            AnalyzedNode, disk_check::DiskCheckOutcome, health_check_primary::ReplicationConnection,
+            AnalyzedNode,
+            disk_check::DiskCheckOutcome,
+            health_check_primary::{ReplicationConnection, ReplicationState},
         },
     },
 };
@@ -281,7 +283,7 @@ fn build_split_brain_replicas(info: &SplitBrainInfo) -> ReplicasView {
 }
 
 fn build_reason_view(reason: Reason, cluster: &AnalyzedCluster) -> ReasonView {
-    let (short, details_json) = format_reason(reason, &cluster.verdict);
+    let (short, details_json) = format_reason(reason, cluster);
     let node_count = cluster.cluster.nodes.len();
     // These verdicts outrank UnexpectedTopology, and the node the cluster is
     // missing may be the very one that would have changed them.
@@ -515,7 +517,8 @@ fn extract_disk_info(cluster: &AnalyzedCluster) -> String {
     clippy::too_many_lines,
     reason = "one match arm per Reason variant; splitting would just trade size for indirection"
 )]
-fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
+fn format_reason(reason: Reason, cluster: &AnalyzedCluster) -> (String, String) {
+    let verdict = &cluster.verdict;
     match reason {
         Reason::ReducedRedundancy => {
             let unreachable: Vec<(&str, Option<DbErrorKind>)> = verdict
@@ -622,7 +625,7 @@ fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
             let Some(ClusterVerdict::SplitBrain(info)) = verdict.cluster_verdict() else {
                 return ("SplitBrain".to_owned(), "{}".to_owned());
             };
-            split_brain_reason(info)
+            split_brain_reason(info, &cluster.cluster.nodes)
         }
         Reason::WritesBlocked => ("WritesBlocked".to_owned(), "{}".to_owned()),
         Reason::WritesUnprotected => ("WritesUnprotected".to_owned(), "{}".to_owned()),
@@ -769,19 +772,23 @@ fn format_reason(reason: Reason, verdict: &Verdict) -> (String, String) {
 ///
 /// Every finding is serialized into the details JSON; only the sanity gates and
 /// the resolution reach the operator-facing short string.
-fn split_brain_reason(info: &SplitBrainInfo) -> (String, String) {
+///
+/// `nodes` are the cluster's nodes, used to show a `pg_stat_replication` client
+/// by its node name when its `application_name` belongs to one.
+fn split_brain_reason(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> (String, String) {
     let short = match info.confidence {
-        Confidence::Refuse => format_refuse(info),
-        Confidence::Conflicting => format!("CONFLICTING/{}", format_resolution(info)),
-        Confidence::BestEffort => format_resolution(info),
+        Confidence::Refuse => format_refuse(info, nodes),
+        Confidence::Conflicting => format!("CONFLICTING/{}", format_resolution(info, nodes)),
+        Confidence::BestEffort => format_resolution(info, nodes),
     };
     let details = serde_json::to_string(info).unwrap_or_else(|_| "{}".to_owned());
     (short, details)
 }
 
-/// Names the sanity gate that failed. The resolution text is suppressed so an
+/// Names the sanity gate that failed or, with every gate passed, the replication
+/// evidence the resolver refused on. The resolution text is suppressed so an
 /// operator cannot act on a winner pick the resolver refuses to stand behind.
-fn format_refuse(info: &SplitBrainInfo) -> String {
+fn format_refuse(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
     let gate = info
         .findings
         .iter()
@@ -812,11 +819,122 @@ fn format_refuse(info: &SplitBrainInfo) -> String {
             | SplitBrainFinding::BidirectionalFlushingConfirmed(_)
             | SplitBrainFinding::ReplicaInCatchup(_)
             | SplitBrainFinding::PrimaryQuorumUnsatisfied { .. }
-            | SplitBrainFinding::DivergentReplicaWal { .. } => None,
+            | SplitBrainFinding::DivergentReplicaWal { .. }
+            | SplitBrainFinding::ReplicaStreamingFromUnknownSender { .. }
+            | SplitBrainFinding::PrimaryReportsUnconfirmedReplica { .. }
+            | SplitBrainFinding::ReplicaForkPositionUnknown { .. } => None,
+        })
+        .or_else(|| {
+            let evidence = unconfirmed_replication_evidence(info, nodes);
+            (!evidence.is_empty()).then(|| format!("{}; cannot resolve", evidence.join("; ")))
         })
         .unwrap_or_else(|| "sanity gate failed".to_owned());
 
     format!("REFUSE/SplitBrain: {}", gate)
+}
+
+/// One clause per finding that reports replication no gated follower accounts
+/// for, in the order found. Empty means no replica was observed streaming by its
+/// own `wal_receiver` and no candidate primary reports a client that may be live.
+fn unconfirmed_replication_evidence(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> Vec<String> {
+    info.findings
+        .iter()
+        .filter_map(|finding| match finding {
+            SplitBrainFinding::PrimaryDoesNotSeeReplica(link) => {
+                let primary = extract_db_number(&link.primary);
+                Some(format!(
+                    "{} streaming from {primary}, unconfirmed by {primary}",
+                    extract_db_number(&link.replica)
+                ))
+            }
+            SplitBrainFinding::ReplicaStreamingFromUnknownSender {
+                replica,
+                sender_host,
+                sender_port,
+                ..
+            } => Some(format!(
+                "{} streaming from unrecognized sender {sender_host}:{sender_port}",
+                extract_db_number(replica)
+            )),
+            SplitBrainFinding::PrimaryReportsUnconfirmedReplica {
+                primary,
+                application_name,
+                client_addr,
+                state,
+            } => {
+                let client = replication_client(application_name, client_addr.as_deref(), nodes);
+                let state = match state {
+                    ReplicationState::Streaming => "streaming".to_owned(),
+                    ReplicationState::Startup
+                    | ReplicationState::Catchup
+                    | ReplicationState::Backup
+                    | ReplicationState::Stopping
+                    | ReplicationState::Unknown => format!("in state {state}"),
+                };
+                Some(format!(
+                    "{} reports {client} {state}, unconfirmed from the replica side",
+                    extract_db_number(primary)
+                ))
+            }
+            SplitBrainFinding::DivergentReplicaWal {
+                replica_node,
+                replica_received_tli,
+                replica_flushed_lsn,
+                fork_tli,
+                fork_lsn,
+            } => Some(format!(
+                "{} holds WAL up to {replica_flushed_lsn} on TL={replica_received_tli}, past \
+                 the fork at {fork_lsn}; acknowledged writes may exist only on TL={fork_tli}",
+                extract_db_number(replica_node)
+            )),
+            SplitBrainFinding::ReplicaForkPositionUnknown {
+                replica,
+                received_tli,
+                higher_timeline_primary,
+                fork_lsn,
+            } => {
+                let replica = extract_db_number(replica);
+                Some(match fork_lsn {
+                    None => format!(
+                        "{replica} received TL={received_tli}; {} history has no fork from \
+                         TL={received_tli}",
+                        extract_db_number(higher_timeline_primary)
+                    ),
+                    Some(fork_lsn) => format!(
+                        "{replica} received TL={received_tli}; its position against the fork \
+                         at {fork_lsn} is unreadable"
+                    ),
+                })
+            }
+            SplitBrainFinding::SystemIdentifierMismatch { .. }
+            | SplitBrainFinding::SynchronousCommitWeakened { .. }
+            | SplitBrainFinding::SyncQuorumDisabled { .. }
+            | SplitBrainFinding::ReplicaWalReceiverStale { .. }
+            | SplitBrainFinding::BidirectionalFlushingConfirmed(_)
+            | SplitBrainFinding::ReplicaInCatchup(_)
+            | SplitBrainFinding::PrimaryQuorumUnsatisfied { .. }
+            | SplitBrainFinding::PrimaryHealthUnavailable { .. }
+            | SplitBrainFinding::UnexpectedNodeCount { .. } => None,
+        })
+        .collect()
+}
+
+/// A `pg_stat_replication` client: the cluster node whose fleet application name
+/// the row carries, or the raw `application_name` for any other client.
+fn replication_client(
+    application_name: &str,
+    client_addr: Option<&str>,
+    nodes: &[AnalyzedNode],
+) -> String {
+    let node = nodes.iter().find(|n| {
+        !application_name.is_empty() && fleet_application_name(&n.node_name) == application_name
+    });
+    match (node, application_name, client_addr) {
+        (Some(node), _, _) => extract_db_number(&node.node_name),
+        (None, "", Some(addr)) => format!("an unnamed client at {addr}"),
+        (None, "", None) => "an unnamed client".to_owned(),
+        (None, name, _) => format!("client '{name}'"),
+    }
 }
 
 /// Names every candidate primary whose health check failed; one unread
@@ -850,7 +968,7 @@ fn node_with_cause(node: &str, cause: Option<DbErrorKind>) -> String {
 }
 
 /// The variant-to-action mapping from ADR-002 §4: name the action.
-fn format_resolution(info: &SplitBrainInfo) -> String {
+fn format_resolution(info: &SplitBrainInfo, nodes: &[AnalyzedNode]) -> String {
     let true_primary = extract_db_number(&info.true_primary);
     let true_quorum = quorum_clause(info, &info.true_primary);
     let stale_name = info.stale_primaries.first().map_or("", String::as_str);
@@ -878,10 +996,18 @@ fn format_resolution(info: &SplitBrainInfo) -> String {
             true_primary_timeline,
             stale_timeline,
             ..
-        } => format!(
-            "SplitBrain: keep {true_primary} (TL={true_primary_timeline}, {true_quorum}), \
-             demote {stale} (TL={stale_timeline}, {stale_quorum}); no live replicas"
-        ),
+        } => {
+            let evidence = unconfirmed_replication_evidence(info, nodes);
+            let replicas = if evidence.is_empty() {
+                "no replica observed streaming".to_owned()
+            } else {
+                evidence.join("; ")
+            };
+            format!(
+                "SplitBrain: keep {true_primary} (TL={true_primary_timeline}, {true_quorum}), \
+                 demote {stale} (TL={stale_timeline}, {stale_quorum}); {replicas}"
+            )
+        }
         SplitBrainResolution::ReplicaFollowing { .. } => format!(
             "SplitBrain: keep {true_primary} ({true_quorum}), demote {stale} ({stale_quorum}); \
              same TL"
@@ -926,9 +1052,9 @@ mod tests {
     use crate::{
         errors::DbErrorKind,
         v2::{
-            analyze::{Confidence, SplitBrainFinding, analyze_cluster},
+            analyze::{Confidence, ReplicationLink, SplitBrainFinding, analyze_cluster},
             cluster::Cluster,
-            scan::Role,
+            scan::{Role, health_check_primary::ReplicationState},
             tests_common::{
                 ClusterBuilder, NodeBuilder, PrimaryHealthBuilder, ReplicaHealthBuilder,
             },
@@ -1015,7 +1141,7 @@ mod tests {
             }],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert!(short.contains("fence db002"), "short was: {short}");
         assert!(short.contains("lower TL=11"), "short was: {short}");
@@ -1037,7 +1163,7 @@ mod tests {
             }],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert!(short.starts_with("REFUSE/"), "short was: {short}");
         assert!(
@@ -1064,7 +1190,7 @@ mod tests {
             }],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert!(short.starts_with("REFUSE/"), "short was: {short}");
         assert!(
@@ -1086,7 +1212,7 @@ mod tests {
             }],
         };
 
-        let (_, details) = split_brain_reason(&info);
+        let (_, details) = split_brain_reason(&info, &[]);
 
         assert!(
             details.contains("ReplicaWalReceiverStale"),
@@ -1110,7 +1236,7 @@ mod tests {
             findings: vec![],
         };
 
-        let (_, details) = split_brain_reason(&info);
+        let (_, details) = split_brain_reason(&info, &[]);
 
         assert!(
             details.contains(r#""fork_lsn":"747/A2FFFC18""#),
@@ -1137,7 +1263,7 @@ mod tests {
             }],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert!(short.contains("keep db002@sto3"), "short was: {short}");
         assert!(short.contains("demote db001@sto2"), "short was: {short}");
@@ -1163,7 +1289,7 @@ mod tests {
             }],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert_eq!(
             short,
@@ -1198,14 +1324,17 @@ mod tests {
             ],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert!(!short.contains("has quorum"), "short was: {short}");
         assert!(
             short.contains("keep db002 (TL=11, quorum unsatisfied)"),
             "short was: {short}"
         );
-        assert!(short.ends_with("; no live replicas"), "short was: {short}");
+        assert!(
+            short.ends_with("; no replica observed streaming"),
+            "short was: {short}"
+        );
     }
 
     #[test]
@@ -1227,7 +1356,7 @@ mod tests {
             }],
         };
 
-        let (short, _) = split_brain_reason(&info);
+        let (short, _) = split_brain_reason(&info, &[]);
 
         assert!(
             short.starts_with("CONFLICTING/SplitBrain: keep db002"),
@@ -1434,7 +1563,7 @@ mod tests {
             ],
         };
 
-        let (short, details) = split_brain_reason(&info);
+        let (short, details) = split_brain_reason(&info, &[]);
 
         assert_eq!(
             short,
@@ -1470,7 +1599,7 @@ mod tests {
             panic!("expected Critical (no streaming replica), got {health:?}");
         };
 
-        let (short, details) = format_reason(Reason::ReducedRedundancy, &cluster.verdict);
+        let (short, details) = format_reason(Reason::ReducedRedundancy, cluster);
 
         assert_eq!(
             short,
@@ -1536,6 +1665,993 @@ mod tests {
                  PrimaryHealthCheckFailed: db001@sto1 (query failed)"
             ),
             "table was:\n{table}"
+        );
+    }
+
+    const DB003_APPLICATION_NAME: &str = "dev_pg_app001_db003";
+    /// db002's history: TL 11 ended at 48F/70000000, where TL 12 forked off. The
+    /// replica builder's positions lie before it unless a test moves them.
+    const FORK_LSN: &str = "48F/70000000";
+    const PAST_THE_FORK: &str = "48F/70000028";
+    const DB002_TIMELINE_HISTORY: &str = "10\t48F/10000000\tno recovery target specified\n\
+                                          11\t48F/70000000\tno recovery target specified\n";
+    const KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED: &str = "CONFLICTING/SplitBrain: keep \
+        db002@sto2 (TL=12, quorum unsatisfied), demote db001@sto1 (TL=11, quorum unsatisfied); \
+        no replica observed streaming";
+
+    /// Seconds before the builders' clock.
+    fn seconds_ago(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::<chrono::Utc>::UNIX_EPOCH - chrono::Duration::seconds(seconds)
+    }
+
+    /// Older than any freshness threshold used in these tests.
+    fn aged_out() -> chrono::DateTime<chrono::Utc> {
+        seconds_ago(600)
+    }
+
+    fn wal_sender_timeout(ms: &str) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::from([("wal_sender_timeout".to_owned(), ms.to_owned())])
+    }
+
+    /// db001, the pre-failover primary, still on TL 11.
+    fn lower_timeline_primary(health: PrimaryHealthBuilder) -> AnalyzedNode {
+        NodeBuilder::new(DB001)
+            .with_id(1)
+            .with_primary(health.with_timeline(11).build())
+            .build()
+    }
+
+    /// db002, promoted to TL 12, with whatever history `health` carries.
+    fn higher_timeline_primary_with(health: PrimaryHealthBuilder) -> AnalyzedNode {
+        NodeBuilder::new(DB002)
+            .with_id(2)
+            .with_primary(
+                health
+                    .with_timeline(12)
+                    .with_synchronous_standby_names(
+                        "ANY 1 ( dev_pg_app001_db001, dev_pg_app001_db003 )",
+                    )
+                    .build(),
+            )
+            .build()
+    }
+
+    /// db002, promoted to TL 12 at `FORK_LSN`.
+    fn higher_timeline_primary(health: PrimaryHealthBuilder) -> AnalyzedNode {
+        higher_timeline_primary_with(health.with_timeline_history(DB002_TIMELINE_HISTORY))
+    }
+
+    fn ip_of(node: &AnalyzedNode) -> String {
+        node.ip_address.to_string()
+    }
+
+    fn db001_ip() -> String {
+        ip_of(&lower_timeline_primary(PrimaryHealthBuilder::new()))
+    }
+
+    fn db002_ip() -> String {
+        ip_of(&higher_timeline_primary(PrimaryHealthBuilder::new()))
+    }
+
+    /// db003 as a replica; the builder puts its `wal_receiver` on TL 11.
+    fn db003_replica(health: ReplicaHealthBuilder) -> AnalyzedNode {
+        NodeBuilder::new(DB003)
+            .with_id(3)
+            .with_replica(health.build())
+            .build()
+    }
+
+    /// db003 with a `wal_receiver` naming db001 whose last message aged out.
+    fn db003_stale_on_db001() -> ReplicaHealthBuilder {
+        ReplicaHealthBuilder::new()
+            .with_sender_host(&db001_ip())
+            .with_last_msg_receipt_time(Some(aged_out()))
+    }
+
+    fn db003_unreachable() -> AnalyzedNode {
+        failed_node(
+            3,
+            DB003,
+            Role::Unknown,
+            Some(DbErrorKind::ConnectionTimeout),
+        )
+    }
+
+    /// The resolver's verdict and the REASON cell for a split brain between
+    /// `db001` (TL 11) and `db002` (TL 12).
+    fn resolve_split(
+        db001: AnalyzedNode,
+        db002: AnalyzedNode,
+        db003: AnalyzedNode,
+    ) -> (SplitBrainInfo, String) {
+        resolve_split_nodes(vec![db001, db002, db003])
+    }
+
+    fn resolve_split_nodes(nodes: Vec<AnalyzedNode>) -> (SplitBrainInfo, String) {
+        let cluster = ClusterBuilder::new("dev-pg-app001")
+            .with_nodes(nodes)
+            .build();
+        let health = analyze_cluster(cluster);
+        let Some(ClusterVerdict::SplitBrain(info)) = health.cluster().verdict.cluster_verdict()
+        else {
+            panic!("expected a SplitBrain cluster verdict, got {health:?}");
+        };
+        (info.clone(), build_cluster_view(&health).reason.short)
+    }
+
+    fn quorum_unsatisfied(primary: &str) -> SplitBrainFinding {
+        SplitBrainFinding::PrimaryQuorumUnsatisfied {
+            primary: primary.to_owned(),
+            required: 1,
+            observed: 0,
+        }
+    }
+
+    fn receiver_stale(claimed_sender: &str) -> SplitBrainFinding {
+        SplitBrainFinding::ReplicaWalReceiverStale {
+            replica: DB003.to_owned(),
+            claimed_sender: claimed_sender.to_owned(),
+        }
+    }
+
+    /// The finding for the first `pg_stat_replication` row of `primary`.
+    fn unconfirmed_row(primary: &AnalyzedNode) -> SplitBrainFinding {
+        let row = &primary.role.as_primary().unwrap().replication[0];
+        SplitBrainFinding::PrimaryReportsUnconfirmedReplica {
+            primary: primary.node_name.clone(),
+            application_name: row.application_name.clone(),
+            client_addr: row.client_addr.clone(),
+            state: row.state.clone(),
+        }
+    }
+
+    fn divergent_wal(position: &str) -> SplitBrainFinding {
+        SplitBrainFinding::DivergentReplicaWal {
+            replica_node: DB003.to_owned(),
+            replica_received_tli: 11,
+            replica_flushed_lsn: position.to_owned(),
+            fork_tli: 11,
+            fork_lsn: FORK_LSN.to_owned(),
+        }
+    }
+
+    fn fork_position_unknown(fork_lsn: Option<&str>) -> SplitBrainFinding {
+        SplitBrainFinding::ReplicaForkPositionUnknown {
+            replica: DB003.to_owned(),
+            received_tli: 11,
+            higher_timeline_primary: DB002.to_owned(),
+            fork_lsn: fork_lsn.map(str::to_owned),
+        }
+    }
+
+    fn refused_timeline_pick(findings: Vec<SplitBrainFinding>) -> SplitBrainInfo {
+        SplitBrainInfo {
+            true_primary: DB001.to_owned(),
+            stale_primaries: vec![DB002.to_owned()],
+            resolution: SplitBrainResolution::Indeterminate,
+            confidence: Confidence::Refuse,
+            findings,
+        }
+    }
+
+    fn higher_timeline_kept(findings: Vec<SplitBrainFinding>) -> SplitBrainInfo {
+        SplitBrainInfo {
+            true_primary: DB002.to_owned(),
+            stale_primaries: vec![DB001.to_owned()],
+            resolution: SplitBrainResolution::HigherTimeline {
+                true_primary_timeline: 12,
+                stale_timeline: 11,
+                fork_lsn: Some(FORK_LSN.to_owned()),
+            },
+            confidence: Confidence::Conflicting,
+            findings,
+        }
+    }
+
+    #[test]
+    fn replica_streaming_from_lower_timeline_unseen_by_it_is_refused() {
+        // db003 is freshly streaming from db001 by its own account; db001's row for
+        // it carries an aged-out reply_time, so the primary side does not confirm.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(
+                PrimaryHealthBuilder::new()
+                    .with_followers(&[DB003_APPLICATION_NAME])
+                    .with_follower_reply_time(aged_out()),
+            ),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(ReplicaHealthBuilder::new().with_sender_host(&db001_ip())),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                SplitBrainFinding::PrimaryDoesNotSeeReplica(ReplicationLink::new(DB001, DB003)),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db003@sto3 streaming from db001@sto1, unconfirmed by \
+             db001@sto1; cannot resolve"
+        );
+    }
+
+    #[test]
+    fn replica_streaming_from_unrecognized_sender_is_refused() {
+        // primary_conninfo names a host that is neither candidate's inventory IP.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                ReplicaHealthBuilder::new().with_sender_host("dev-pg-app001-vip.example.com"),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                SplitBrainFinding::ReplicaStreamingFromUnknownSender {
+                    replica: DB003.to_owned(),
+                    sender_host: "dev-pg-app001-vip.example.com".to_owned(),
+                    sender_port: 5432,
+                    received_tli: 11,
+                },
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db003@sto3 streaming from unrecognized sender \
+             dev-pg-app001-vip.example.com:5432; cannot resolve"
+        );
+    }
+
+    #[test]
+    fn unrecognized_sender_freshness_uses_the_widest_candidate_threshold() {
+        // 100 s since the last message: aged out under db001's 60 s threshold,
+        // fresh under db002's 180 s one.
+        let (info, _) = resolve_split(
+            lower_timeline_primary(
+                PrimaryHealthBuilder::new().with_config(wal_sender_timeout("60000")),
+            ),
+            higher_timeline_primary(
+                PrimaryHealthBuilder::new().with_config(wal_sender_timeout("300000")),
+            ),
+            db003_replica(
+                ReplicaHealthBuilder::new()
+                    .with_sender_host("dev-pg-app001-vip.example.com")
+                    .with_last_msg_receipt_time(Some(seconds_ago(100))),
+            ),
+        );
+
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert!(matches!(
+            info.findings.last(),
+            Some(SplitBrainFinding::ReplicaStreamingFromUnknownSender { .. })
+        ));
+    }
+
+    #[test]
+    fn lower_timeline_primary_reporting_unreachable_replica_streaming_is_refused() {
+        let db001 = lower_timeline_primary(
+            PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+        );
+        let row = unconfirmed_row(&db001);
+
+        let (info, short) = resolve_split(
+            db001,
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                row
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db001@sto1 reports db003@sto3 streaming, unconfirmed from the \
+             replica side; cannot resolve"
+        );
+    }
+
+    #[test]
+    fn lower_timeline_primary_row_beside_replica_without_wal_receiver_is_refused() {
+        // The receiver-less replica alone is the known gap; db001 still listing it
+        // as streaming is what withholds the pick.
+        let db001 = lower_timeline_primary(
+            PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+        );
+        let row = unconfirmed_row(&db001);
+
+        let (info, short) = resolve_split(
+            db001,
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(ReplicaHealthBuilder::new().without_wal_receiver()),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                row
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db001@sto1 reports db003@sto3 streaming, unconfirmed from the \
+             replica side; cannot resolve"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::catchup(ReplicationState::Catchup, false, "in state catchup")]
+    #[case::streaming_without_reply_time(ReplicationState::Streaming, true, "streaming")]
+    #[case::unrecognized_state(ReplicationState::Unknown, false, "in state unknown")]
+    #[case::unrecognized_state_without_reply_time(
+        ReplicationState::Unknown,
+        true,
+        "in state unknown"
+    )]
+    fn lower_timeline_primary_row_that_cannot_be_ruled_out_is_refused(
+        #[case] state: ReplicationState,
+        #[case] reply_time_missing: bool,
+        #[case] rendered_state: &str,
+    ) {
+        let mut health = PrimaryHealthBuilder::new()
+            .with_followers(&[DB003_APPLICATION_NAME])
+            .with_follower_state(state);
+        if reply_time_missing {
+            health = health.without_follower_reply_time();
+        }
+        let db001 = lower_timeline_primary(health);
+        let row = unconfirmed_row(&db001);
+
+        let (info, short) = resolve_split(
+            db001,
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                row
+            ])
+        );
+        assert_eq!(
+            short,
+            format!(
+                "REFUSE/SplitBrain: db001@sto1 reports db003@sto3 {rendered_state}, unconfirmed \
+                 from the replica side; cannot resolve"
+            )
+        );
+    }
+
+    #[test]
+    fn lower_timeline_primary_row_for_a_client_outside_the_cluster_is_named_raw() {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new().with_followers(&["pg_receivewal"])),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db001@sto1 reports client 'pg_receivewal' streaming, \
+             unconfirmed from the replica side; cannot resolve"
+        );
+    }
+
+    #[rstest::rstest]
+    // 100 s since the standby's last reply.
+    #[case::within_its_own_threshold("300000", "60000", true)]
+    #[case::beyond_its_own_threshold("60000", "300000", false)]
+    fn primary_side_row_is_aged_by_its_own_primary_threshold(
+        #[case] db001_timeout: &str,
+        #[case] db002_timeout: &str,
+        #[case] refused: bool,
+    ) {
+        let (info, _) = resolve_split(
+            lower_timeline_primary(
+                PrimaryHealthBuilder::new()
+                    .with_config(wal_sender_timeout(db001_timeout))
+                    .with_followers(&[DB003_APPLICATION_NAME])
+                    .with_follower_reply_time(seconds_ago(100)),
+            ),
+            higher_timeline_primary(
+                PrimaryHealthBuilder::new().with_config(wal_sender_timeout(db002_timeout)),
+            ),
+            db003_unreachable(),
+        );
+
+        assert_eq!(info.confidence == Confidence::Refuse, refused, "{info:#?}");
+    }
+
+    #[test]
+    fn stale_receiver_past_the_fork_on_lower_timeline_is_refused() {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(db003_stale_on_db001().with_flushed_lsn(PAST_THE_FORK)),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                divergent_wal(PAST_THE_FORK),
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db003@sto3 holds WAL up to 48F/70000028 on TL=11, past the \
+             fork at 48F/70000000; acknowledged writes may exist only on TL=11; cannot resolve"
+        );
+    }
+
+    #[test]
+    fn receiver_past_the_fork_naming_the_higher_timeline_primary_is_refused() {
+        // Re-pointed at db002 while still holding TL 11 WAL from past the fork.
+        let (info, _) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                ReplicaHealthBuilder::new()
+                    .with_sender_host(&db002_ip())
+                    .with_last_msg_receipt_time(Some(aged_out()))
+                    .with_flushed_lsn(PAST_THE_FORK),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                receiver_stale(DB002),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                divergent_wal(PAST_THE_FORK),
+            ])
+        );
+    }
+
+    #[test]
+    fn stale_receiver_past_the_fork_naming_an_unrecognized_sender_is_refused() {
+        let (info, _) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                ReplicaHealthBuilder::new()
+                    .with_sender_host("dev-pg-app001-vip.example.com")
+                    .with_last_msg_receipt_time(Some(aged_out()))
+                    .with_flushed_lsn(PAST_THE_FORK),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                divergent_wal(PAST_THE_FORK),
+            ])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::replay_position(
+        ReplicaHealthBuilder::new().with_last_wal_replay_lsn("48F/70000140"),
+        "48F/70000140"
+    )]
+    #[case::receive_position(
+        ReplicaHealthBuilder::new().with_last_wal_receive_lsn("48F/700000F8"),
+        "48F/700000F8"
+    )]
+    #[case::furthest_of_both(
+        ReplicaHealthBuilder::new()
+            .with_last_wal_replay_lsn("48F/70000140")
+            .with_last_wal_receive_lsn("48F/700001A0"),
+        "48F/700001A0"
+    )]
+    fn restarted_receiver_is_placed_by_the_furthest_position_reported(
+        #[case] health: ReplicaHealthBuilder,
+        #[case] furthest: &str,
+    ) {
+        // flushed_lsn restarted before the fork; the replica got further earlier.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                health
+                    .with_sender_host(&db001_ip())
+                    .with_last_msg_receipt_time(Some(aged_out()))
+                    .with_flushed_lsn("48F/6F000000"),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                divergent_wal(furthest),
+            ])
+        );
+        assert_eq!(
+            short,
+            format!(
+                "REFUSE/SplitBrain: db003@sto3 holds WAL up to {furthest} on TL=11, past the \
+                 fork at 48F/70000000; acknowledged writes may exist only on TL=11; cannot \
+                 resolve"
+            )
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::no_history_collected(None)]
+    // db002's lineage is 10 -> 12: TL 11 is a sibling, never an ancestor.
+    #[case::forked_from_an_ancestor(Some("10\t48F/10000000\tno recovery target specified\n"))]
+    fn receiver_on_lower_timeline_with_no_recorded_fork_is_refused(#[case] history: Option<&str>) {
+        let db002 = match history {
+            Some(history) => PrimaryHealthBuilder::new().with_timeline_history(history),
+            None => PrimaryHealthBuilder::new(),
+        };
+
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary_with(db002),
+            db003_replica(db003_stale_on_db001()),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                fork_position_unknown(None),
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db003@sto3 received TL=11; db002@sto2 history has no fork from \
+             TL=11; cannot resolve"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty("")]
+    #[case::unparseable("not-an-lsn")]
+    fn receiver_on_lower_timeline_with_unreadable_position_is_refused(#[case] flushed_lsn: &str) {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(db003_stale_on_db001().with_flushed_lsn(flushed_lsn)),
+        );
+
+        assert_eq!(
+            info,
+            refused_timeline_pick(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                fork_position_unknown(Some(FORK_LSN)),
+            ])
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db003@sto3 received TL=11; its position against the fork at \
+             48F/70000000 is unreadable; cannot resolve"
+        );
+    }
+
+    #[test]
+    fn unreadable_flushed_lsn_beside_a_readable_position_before_the_fork_keeps_higher_timeline() {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                db003_stale_on_db001()
+                    .with_flushed_lsn("")
+                    .with_last_wal_replay_lsn("48F/6F000000"),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+            ])
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[test]
+    fn unreachable_replica_with_nothing_streaming_keeps_higher_timeline() {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![quorum_unsatisfied(DB001), quorum_unsatisfied(DB002)])
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[test]
+    fn unreachable_replica_with_no_recorded_fork_keeps_higher_timeline() {
+        // A missing fork alone refuses nothing: no receiver is on the lower timeline.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary_with(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert!(matches!(
+            info.resolution,
+            SplitBrainResolution::HigherTimeline { fork_lsn: None, .. }
+        ));
+        assert_eq!(info.confidence, Confidence::Conflicting);
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[rstest::rstest]
+    #[case::fork_recorded(higher_timeline_primary(PrimaryHealthBuilder::new()))]
+    #[case::no_fork_recorded(higher_timeline_primary_with(PrimaryHealthBuilder::new()))]
+    fn replica_without_wal_receiver_keeps_higher_timeline(#[case] db002: AnalyzedNode) {
+        // ADR-002 rows C-f and C-g: the interim behaviour, a known gap.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            db002,
+            db003_replica(ReplicaHealthBuilder::new().without_wal_receiver()),
+        );
+
+        assert_eq!(info.true_primary, DB002);
+        assert!(matches!(
+            info.resolution,
+            SplitBrainResolution::HigherTimeline { .. }
+        ));
+        assert_eq!(info.confidence, Confidence::Conflicting);
+        assert_eq!(
+            info.findings,
+            vec![quorum_unsatisfied(DB001), quorum_unsatisfied(DB002)]
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[rstest::rstest]
+    #[case::streaming(ReplicationState::Streaming)]
+    #[case::unrecognized_state(ReplicationState::Unknown)]
+    fn aged_out_primary_side_row_does_not_block_the_timeline_pick(#[case] state: ReplicationState) {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(
+                PrimaryHealthBuilder::new()
+                    .with_followers(&[DB003_APPLICATION_NAME])
+                    .with_follower_state(state)
+                    .with_follower_reply_time(aged_out()),
+            ),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![quorum_unsatisfied(DB001), quorum_unsatisfied(DB002)])
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[rstest::rstest]
+    #[case::at_the_fork("48F/70000000")]
+    #[case::before_the_fork("48F/6FFFFFF8")]
+    #[case::before_the_fork_with_a_lower_high_word("48E/FF000000")]
+    fn stale_receiver_not_past_the_fork_keeps_higher_timeline(#[case] flushed_lsn: &str) {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(db003_stale_on_db001().with_flushed_lsn(flushed_lsn)),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+            ])
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    /// A candidate primary on `timeline`; `id` 1 is db001, 2 is db002.
+    fn candidate_on(id: u32, timeline: i32, health: PrimaryHealthBuilder) -> AnalyzedNode {
+        let (name, standbys) = if id == 1 {
+            (DB001, "ANY 1 ( dev_pg_app001_db002, dev_pg_app001_db003 )")
+        } else {
+            (DB002, "ANY 1 ( dev_pg_app001_db001, dev_pg_app001_db003 )")
+        };
+        NodeBuilder::new(name)
+            .with_id(id)
+            .with_primary(
+                health
+                    .with_timeline(timeline)
+                    .with_synchronous_standby_names(standbys)
+                    .build(),
+            )
+            .build()
+    }
+
+    #[test]
+    fn receiver_on_a_third_lineage_with_no_recorded_fork_is_refused() {
+        // db001 on TL 10, db002 on TL 12 forked from TL 10, db003's receiver on
+        // TL 11: a lineage neither candidate is on and db002 never passed through.
+        let (info, short) = resolve_split(
+            candidate_on(1, 10, PrimaryHealthBuilder::new()),
+            candidate_on(
+                2,
+                12,
+                PrimaryHealthBuilder::new()
+                    .with_timeline_history("10\t48F/10000000\tno recovery target specified\n"),
+            ),
+            db003_replica(db003_stale_on_db001()),
+        );
+
+        assert_eq!(info.resolution, SplitBrainResolution::Indeterminate);
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert_eq!(
+            info.findings.last(),
+            Some(&fork_position_unknown(None)),
+            "{:#?}",
+            info.findings
+        );
+        assert_eq!(
+            short,
+            "REFUSE/SplitBrain: db003@sto3 received TL=11; db002@sto2 history has no fork from \
+             TL=11; cannot resolve"
+        );
+    }
+
+    #[test]
+    fn receiver_past_the_fork_on_a_timeline_no_candidate_is_on_is_refused() {
+        // db002's lineage is 10 -> 11 -> 12 and db001 is still on TL 10; db003 holds
+        // TL 11 WAL from past the point where TL 12 forked off.
+        let (info, _) = resolve_split(
+            candidate_on(1, 10, PrimaryHealthBuilder::new()),
+            candidate_on(
+                2,
+                12,
+                PrimaryHealthBuilder::new().with_timeline_history(DB002_TIMELINE_HISTORY),
+            ),
+            db003_replica(db003_stale_on_db001().with_flushed_lsn(PAST_THE_FORK)),
+        );
+
+        assert_eq!(info.resolution, SplitBrainResolution::Indeterminate);
+        assert_eq!(info.confidence, Confidence::Refuse);
+        assert_eq!(info.findings.last(), Some(&divergent_wal(PAST_THE_FORK)));
+    }
+
+    #[test]
+    fn receiver_on_an_ancestor_timeline_before_its_fork_keeps_higher_timeline() {
+        // db003's receiver is on TL 10, which db002's lineage left at 48F/10000000.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                db003_stale_on_db001()
+                    .with_timeline(10)
+                    .with_flushed_lsn("48F/0F000000"),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![
+                receiver_stale(DB001),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+            ])
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[rstest::rstest]
+    #[case::before_the_fork("0/4FFFFF8", false)]
+    #[case::at_the_fork("0/5000000", false)]
+    #[case::past_the_fork("0/5000028", true)]
+    fn receiver_is_placed_against_the_fork_from_timeline_one(
+        #[case] flushed_lsn: &str,
+        #[case] refused: bool,
+    ) {
+        // A TL 1 primary has no history file of its own; db002's records the fork.
+        let (info, _) = resolve_split(
+            candidate_on(1, 1, PrimaryHealthBuilder::new()),
+            candidate_on(
+                2,
+                2,
+                PrimaryHealthBuilder::new()
+                    .with_timeline_history("1\t0/5000000\tno recovery target specified\n"),
+            ),
+            db003_replica(
+                db003_stale_on_db001()
+                    .with_timeline(1)
+                    .with_flushed_lsn(flushed_lsn),
+            ),
+        );
+
+        assert_eq!(info.confidence == Confidence::Refuse, refused, "{info:#?}");
+        assert_eq!(
+            info.findings
+                .iter()
+                .any(|f| matches!(f, SplitBrainFinding::DivergentReplicaWal { .. })),
+            refused,
+            "{:#?}",
+            info.findings
+        );
+        assert_eq!(
+            matches!(
+                info.resolution,
+                SplitBrainResolution::HigherTimeline {
+                    true_primary_timeline: 2,
+                    stale_timeline: 1,
+                    ..
+                }
+            ),
+            !refused
+        );
+    }
+
+    #[test]
+    fn unrecognized_sender_on_the_highest_timeline_keeps_the_pick() {
+        // Only db002's lineage produces TL 12, so whatever host db003 streams from
+        // it is not acknowledging for db001.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                ReplicaHealthBuilder::new()
+                    .with_timeline(12)
+                    .with_sender_host("dev-pg-app001-vip.example.com"),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                SplitBrainFinding::ReplicaStreamingFromUnknownSender {
+                    replica: DB003.to_owned(),
+                    sender_host: "dev-pg-app001-vip.example.com".to_owned(),
+                    sender_port: 5432,
+                    received_tli: 12,
+                },
+            ])
+        );
+        assert_eq!(
+            short,
+            "CONFLICTING/SplitBrain: keep db002@sto2 (TL=12, quorum unsatisfied), demote \
+             db001@sto1 (TL=11, quorum unsatisfied); db003@sto3 streaming from unrecognized \
+             sender dev-pg-app001-vip.example.com:5432"
+        );
+    }
+
+    #[rstest::rstest]
+    // The promoted db002 lingers in db001's pg_stat_replication.
+    #[case::the_other_candidate("dev_pg_app001_db002")]
+    #[case::the_reporting_primary_itself("dev_pg_app001_db001")]
+    fn lower_timeline_primary_row_naming_a_candidate_does_not_block(
+        #[case] application_name: &str,
+    ) {
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new().with_followers(&[application_name])),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_unreachable(),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![quorum_unsatisfied(DB001), quorum_unsatisfied(DB002)])
+        );
+        assert_eq!(short, KEEP_HIGHER_TIMELINE_NO_REPLICA_OBSERVED);
+    }
+
+    #[test]
+    fn refusal_with_a_replica_present_is_the_same_under_reversed_node_order() {
+        let nodes = || {
+            vec![
+                lower_timeline_primary(
+                    PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+                ),
+                higher_timeline_primary(PrimaryHealthBuilder::new()),
+                db003_replica(db003_stale_on_db001().with_flushed_lsn(PAST_THE_FORK)),
+            ]
+        };
+        let mut reversed_nodes = nodes();
+        reversed_nodes.reverse();
+
+        let forward = resolve_split_nodes(nodes());
+        let reversed = resolve_split_nodes(reversed_nodes);
+
+        assert_eq!(forward.0.confidence, Confidence::Refuse);
+        assert_eq!(forward.0.findings.len(), 5, "{:#?}", forward.0.findings);
+        assert_eq!(forward, reversed);
+    }
+
+    #[test]
+    fn unconfirmed_row_on_higher_timeline_primary_keeps_the_pick() {
+        // A primary-side row for db002 sides with the timeline pick. It is still
+        // one-sided, so no follower is counted and the pick stays Conflicting.
+        let db002 = higher_timeline_primary(
+            PrimaryHealthBuilder::new().with_followers(&[DB003_APPLICATION_NAME]),
+        );
+        let row = unconfirmed_row(&db002);
+
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            db002,
+            db003_unreachable(),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+                row
+            ])
+        );
+        assert_eq!(
+            short,
+            "CONFLICTING/SplitBrain: keep db002@sto2 (TL=12, quorum unsatisfied), demote \
+             db001@sto1 (TL=11, quorum unsatisfied); db002@sto2 reports db003@sto3 streaming, \
+             unconfirmed from the replica side"
+        );
+    }
+
+    #[test]
+    fn replica_streaming_from_higher_timeline_unseen_by_it_keeps_the_pick() {
+        // db003 follows db002 on TL 12 by its own account; db002 lists no row for it.
+        let (info, short) = resolve_split(
+            lower_timeline_primary(PrimaryHealthBuilder::new()),
+            higher_timeline_primary(PrimaryHealthBuilder::new()),
+            db003_replica(
+                ReplicaHealthBuilder::new()
+                    .with_timeline(12)
+                    .with_sender_host(&db002_ip()),
+            ),
+        );
+
+        assert_eq!(
+            info,
+            higher_timeline_kept(vec![
+                SplitBrainFinding::PrimaryDoesNotSeeReplica(ReplicationLink::new(DB002, DB003)),
+                quorum_unsatisfied(DB001),
+                quorum_unsatisfied(DB002),
+            ])
+        );
+        assert_eq!(
+            short,
+            "CONFLICTING/SplitBrain: keep db002@sto2 (TL=12, quorum unsatisfied), demote \
+             db001@sto1 (TL=11, quorum unsatisfied); db003@sto3 streaming from db002@sto2, \
+             unconfirmed by db002@sto2"
         );
     }
 

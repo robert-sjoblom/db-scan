@@ -6,10 +6,18 @@ use crate::{
     errors::DbErrorKind,
     v2::{
         analyze::{
-            NodeName, get_timeline,
+            NodeName,
+            checks::parse_lsn,
+            get_timeline,
             sync_standby_names::{Quorum, parse},
         },
-        scan::{AnalyzedNode, Role, health_check_primary::ReplicationState},
+        scan::{
+            AnalyzedNode, Role,
+            health_check_primary::{
+                PrimaryHealthCheckResult, ReplicationConnection, ReplicationState,
+            },
+            health_check_replica::{ReplicaHealthCheckResult, WalReceiverInfo},
+        },
     },
 };
 
@@ -50,8 +58,9 @@ pub enum SplitBrainResolution {
         fork_lsn: Option<String>,
     },
     /// Cannot determine true primary - timelines equal with no replica evidence,
-    /// a candidate primary's health check failed, or the cluster does not have
-    /// the expected number of nodes.
+    /// a candidate primary's health check failed, the cluster does not have
+    /// the expected number of nodes, or the timelines differ and unconfirmed
+    /// replication evidence contradicts keeping the higher one.
     Indeterminate,
 }
 
@@ -116,12 +125,45 @@ pub enum SplitBrainFinding {
         required: u32,
         observed: u32,
     },
+    /// A replica whose `wal_receiver` is on a timeline other than the highest
+    /// reports a position past the point where the highest timeline's lineage left
+    /// that timeline.
+    /// `fork_tli` is the timeline that ended at `fork_lsn`; `replica_flushed_lsn`
+    /// is the furthest of the positions the replica reports (flushed, received,
+    /// replayed).
     DivergentReplicaWal {
         replica_node: NodeName,
         replica_received_tli: i32,
         replica_flushed_lsn: String,
         fork_tli: i32,
         fork_lsn: String,
+    },
+    /// A replica is live-streaming by its own `wal_receiver` from a host and port
+    /// that match no candidate primary. Which primary it acks for is unknown unless
+    /// `received_tli` is the highest timeline.
+    ReplicaStreamingFromUnknownSender {
+        replica: NodeName,
+        sender_host: String,
+        sender_port: i32,
+        received_tli: i32,
+    },
+    /// A candidate primary's `pg_stat_replication` has a row that may be live and
+    /// that no replica's own `wal_receiver` confirmed.
+    PrimaryReportsUnconfirmedReplica {
+        primary: NodeName,
+        application_name: String,
+        client_addr: Option<String>,
+        state: ReplicationState,
+    },
+    /// A replica's `wal_receiver` is on a timeline other than the highest and its
+    /// position cannot be placed against the higher timeline's fork. With `fork_lsn`
+    /// None the higher-timeline primary's history records no fork from that
+    /// timeline; otherwise an LSN could not be read.
+    ReplicaForkPositionUnknown {
+        replica: NodeName,
+        received_tli: i32,
+        higher_timeline_primary: NodeName,
+        fork_lsn: Option<String>,
     },
     /// A candidate primary answered `pg_is_in_recovery()` = false and then failed
     /// its health check, so its timeline, followers and sync settings are unread.
@@ -165,6 +207,12 @@ pub(super) fn resolve_split_brain(
         primaries.len() >= 2,
         "resolve_split_brain requires at least 2 primaries"
     );
+
+    // Name order, so the findings read the same whatever order the scan returned
+    // the nodes in.
+    let mut primaries = primaries.to_vec();
+    primaries.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+    let primaries = primaries.as_slice();
 
     let timeline_info = extract_timeline_info(primaries);
 
@@ -224,7 +272,12 @@ pub(super) fn resolve_split_brain(
     findings.extend(following_findings);
     findings.extend(emit_quorum_findings(primaries, &replicas_following));
 
-    determine_true_primary(&timeline_info, &replicas_following, &findings)
+    determine_true_primary(
+        &timeline_info,
+        &replicas_following,
+        filtered_replicas.as_slice(),
+        findings,
+    )
 }
 
 /// Split brain where at least one candidate primary failed its health check.
@@ -400,7 +453,7 @@ fn build_replica_following_map(
         // Uses the primary's `wal_sender_timeout`; the replica row's lifetime actually
         // follows the standby's `wal_receiver_timeout`, which is not collected yet. Both
         // are 5min fleet-wide, so the threshold holds (ADR-002 §1).
-        let threshold_ms = (parse_wal_sender_timeout(&p_health.configuration) / 2) + 30_000;
+        let threshold_ms = freshness_threshold_ms(p_health);
 
         for replica in replicas {
             let Role::Replica { health: r_health } = &replica.role else {
@@ -417,10 +470,7 @@ fn build_replica_following_map(
             // on a connection that just died.
             let replica_passes = wr.sender_host == primary.ip_address.to_string()
                 && wr.sender_port == 5432
-                && matches!(wr.status.as_str(), "streaming" | "catchup")
-                && wr.last_msg_receipt_time.is_some_and(|t| {
-                    (r_health.current_time - t).num_milliseconds() <= threshold_ms
-                });
+                && receiver_is_live(wr, r_health, threshold_ms);
 
             if !replica_passes {
                 // Only flag stale when the replica's `sender_host` named this
@@ -443,13 +493,7 @@ fn build_replica_following_map(
             let primary_row = p_health.replication.iter().find(|conn| {
                 !conn.application_name.is_empty()
                     && conn.application_name == replica_application_name
-                    && matches!(
-                        conn.state,
-                        ReplicationState::Streaming | ReplicationState::Catchup
-                    )
-                    && conn.reply_time.is_some_and(|t| {
-                        (p_health.current_time - t).num_milliseconds() <= threshold_ms
-                    })
+                    && sender_row_is_live(conn, p_health, threshold_ms)
             });
 
             match primary_row {
@@ -490,12 +534,13 @@ fn build_replica_following_map(
 fn determine_true_primary(
     timeline_info: &TimelineInfo<'_>,
     replicas_following: &HashMap<NodeName, Vec<NodeName>>,
-    findings: &[SplitBrainFinding],
+    replicas: &[&AnalyzedNode],
+    mut findings: Vec<SplitBrainFinding>,
 ) -> SplitBrainInfo {
     let mut split_brain_info = if timeline_info.primaries_with_highest_timeline.len() == 1
         && !timeline_info.primaries_with_lower_timeline.is_empty()
     {
-        resolve_with_different_timelines(timeline_info, replicas_following)
+        resolve_with_different_timelines(timeline_info, replicas_following, replicas, &findings)
     } else if timeline_info.primaries_with_highest_timeline.len() > 1 {
         resolve_with_equal_timelines(timeline_info, replicas_following)
     } else {
@@ -516,15 +561,17 @@ fn determine_true_primary(
         }
     };
 
-    split_brain_info.findings.extend_from_slice(findings);
+    findings.append(&mut split_brain_info.findings);
+    split_brain_info.findings = findings;
 
+    // The resolver's own confidence is a floor: it refuses when a finding that is
+    // only a contradiction on its own speaks against the pick it would have made.
     let true_primary = split_brain_info.true_primary.as_str();
     let confidence = split_brain_info
         .findings
         .iter()
         .map(|f| determine_confidence_level(f, true_primary))
-        .min()
-        .unwrap_or(Confidence::BestEffort);
+        .fold(split_brain_info.confidence, Ord::min);
 
     split_brain_info.confidence = confidence;
     split_brain_info
@@ -536,6 +583,7 @@ fn determine_confidence_level(finding: &SplitBrainFinding, true_primary: &str) -
         | SplitBrainFinding::SynchronousCommitWeakened { .. }
         | SplitBrainFinding::SyncQuorumDisabled { .. }
         | SplitBrainFinding::DivergentReplicaWal { .. }
+        | SplitBrainFinding::ReplicaForkPositionUnknown { .. }
         | SplitBrainFinding::PrimaryHealthUnavailable { .. }
         | SplitBrainFinding::UnexpectedNodeCount { .. } => Confidence::Refuse,
         // A quorum-blocked primary cannot have ack'd writes. When it's a stale
@@ -549,8 +597,14 @@ fn determine_confidence_level(finding: &SplitBrainFinding, true_primary: &str) -
                 Confidence::BestEffort
             }
         }
+        // Contradictions a verdict can stand beside. The one-sided ones make
+        // `resolve_with_different_timelines` refuse when they speak for a
+        // lower-timeline primary; that floor is applied by the resolver, since this
+        // mapping cannot tell which timeline a primary is on.
         SplitBrainFinding::ReplicaWalReceiverStale { .. }
         | SplitBrainFinding::PrimaryDoesNotSeeReplica(_)
+        | SplitBrainFinding::PrimaryReportsUnconfirmedReplica { .. }
+        | SplitBrainFinding::ReplicaStreamingFromUnknownSender { .. }
         | SplitBrainFinding::ReplicaInCatchup(_) => Confidence::Conflicting,
         SplitBrainFinding::BidirectionalFlushingConfirmed(_) => Confidence::BestEffort,
     }
@@ -560,18 +614,23 @@ fn determine_confidence_level(finding: &SplitBrainFinding, true_primary: &str) -
 ///
 /// One primary has a higher timeline - but we still need to check if replicas disagree.
 /// Replica evidence can override timeline analysis.
+///
+/// With no gated follower on either side the higher timeline is kept only when
+/// nothing observed speaks against it; see `contradicts_timeline_pick`.
 fn resolve_with_different_timelines(
     timeline_info: &TimelineInfo<'_>,
     replicas_following: &HashMap<NodeName, Vec<NodeName>>,
+    replicas: &[&AnalyzedNode],
+    gate_findings: &[SplitBrainFinding],
 ) -> SplitBrainInfo {
     let stale_tl = timeline_info.primaries_with_lower_timeline[0].1;
     let highest_tl_node = timeline_info.highest_timeline_node;
     let highest_tl = timeline_info.highest_timeline;
-    // On this topology the two primaries are always TL N and N+1 with N+1 forked
-    // directly from N, so this is Some whenever the timelines differ. A None would
-    // need three concurrent primaries on three timelines; a failed history read
-    // never reaches the resolver (the node becomes UnknownPrimary). Read a None
-    // in a capture as a history that failed to parse before anything else.
+    // Some in the usual failover, where TL N+1 forked directly from TL N. None when
+    // the higher timeline is a sibling of the lower one (a second promotion from a
+    // common ancestor) or when the higher-timeline primary returned no history. A
+    // failed history read never reaches the resolver (the node becomes
+    // UnknownPrimary).
     let fork_lsn = highest_tl_node
         .role
         .as_primary()
@@ -634,25 +693,221 @@ fn resolve_with_different_timelines(
             findings: vec![],
         }
     } else {
-        // No replica evidence - trust timeline
-        let stale_primaries: Vec<NodeName> = timeline_info
+        let lower_timeline_primaries: Vec<&NodeName> = timeline_info
             .primaries_with_lower_timeline
             .iter()
-            .map(|(n, _)| n.node_name.clone())
+            .map(|(n, _)| &n.node_name)
             .collect();
+        let findings = unconfirmed_replication_evidence(timeline_info, replicas);
 
+        if gate_findings
+            .iter()
+            .chain(findings.iter())
+            .any(|f| contradicts_timeline_pick(f, &lower_timeline_primaries, highest_tl))
+        {
+            // Name order, the same label `refused` uses; it carries no evidence.
+            let mut candidates = lower_timeline_primaries;
+            candidates.push(&highest_tl_node.node_name);
+            candidates.sort();
+
+            return SplitBrainInfo {
+                true_primary: candidates[0].clone(),
+                stale_primaries: candidates.into_iter().skip(1).cloned().collect(),
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings,
+            };
+        }
+
+        // Nothing speaks against the higher timeline - trust it
         SplitBrainInfo {
             true_primary: highest_tl_node.node_name.clone(),
-            stale_primaries,
+            stale_primaries: lower_timeline_primaries.into_iter().cloned().collect(),
             resolution: SplitBrainResolution::HigherTimeline {
                 true_primary_timeline: highest_tl,
                 stale_timeline: stale_tl,
                 fork_lsn,
             },
             confidence: Confidence::BestEffort,
-            findings: vec![],
+            findings,
         }
     }
+}
+
+/// Whether a finding is evidence that a lower-timeline primary may hold
+/// acknowledged writes, which demoting it in favour of the higher timeline would
+/// destroy. Consulted only when no replica passed the full gate for any primary.
+fn contradicts_timeline_pick(
+    finding: &SplitBrainFinding,
+    lower_timeline_primaries: &[&NodeName],
+    highest_timeline: i32,
+) -> bool {
+    match finding {
+        // One side of a streaming connection to this primary looks live. That is
+        // short of proof that it acks (the other side disagrees or is unread), and
+        // equally short of proof that the primary is isolated.
+        SplitBrainFinding::PrimaryDoesNotSeeReplica(link) => {
+            lower_timeline_primaries.contains(&&link.primary)
+        }
+        SplitBrainFinding::PrimaryReportsUnconfirmedReplica { primary, .. } => {
+            lower_timeline_primaries.contains(&primary)
+        }
+        // An unknown sender could be either primary behind a hostname, VIP or
+        // second interface, so the replica's allegiance is unprovable. The
+        // exception is a receiver on the highest timeline: only the higher
+        // primary's lineage produces that timeline, so the replica cannot be
+        // acknowledging for a lower one.
+        SplitBrainFinding::ReplicaStreamingFromUnknownSender { received_tli, .. } => {
+            *received_tli != highest_timeline
+        }
+        // Only ever reported for a receiver off the highest timeline.
+        SplitBrainFinding::DivergentReplicaWal { .. }
+        | SplitBrainFinding::ReplicaForkPositionUnknown { .. } => true,
+        SplitBrainFinding::SystemIdentifierMismatch { .. }
+        | SplitBrainFinding::SynchronousCommitWeakened { .. }
+        | SplitBrainFinding::SyncQuorumDisabled { .. }
+        | SplitBrainFinding::ReplicaWalReceiverStale { .. }
+        | SplitBrainFinding::BidirectionalFlushingConfirmed(_)
+        | SplitBrainFinding::ReplicaInCatchup(_)
+        | SplitBrainFinding::PrimaryQuorumUnsatisfied { .. }
+        | SplitBrainFinding::PrimaryHealthUnavailable { .. }
+        | SplitBrainFinding::UnexpectedNodeCount { .. } => false,
+    }
+}
+
+/// Replication evidence the gate leaves unreported, collected when no replica
+/// passed it for any primary. Ordered: fork findings, unknown senders, then
+/// primary-side rows.
+fn unconfirmed_replication_evidence(
+    timeline_info: &TimelineInfo<'_>,
+    replicas: &[&AnalyzedNode],
+) -> Vec<SplitBrainFinding> {
+    let candidates: Vec<(&AnalyzedNode, &PrimaryHealthCheckResult)> = timeline_info
+        .primaries_with_highest_timeline
+        .iter()
+        .chain(timeline_info.primaries_with_lower_timeline.iter())
+        .filter_map(|(p, _)| p.role.as_primary().map(|h| (*p, h)))
+        .collect();
+    let receivers: Vec<(&AnalyzedNode, &ReplicaHealthCheckResult, &WalReceiverInfo)> = replicas
+        .iter()
+        .filter_map(|r| match &r.role {
+            Role::Replica { health } => health.wal_receiver.as_ref().map(|wr| (*r, &**health, wr)),
+            Role::Primary { .. } | Role::Unknown | Role::UnknownPrimary | Role::UnknownReplica => {
+                None
+            }
+        })
+        .collect();
+
+    let mut findings = Vec::new();
+
+    // WAL on another timeline past the point where the highest timeline's lineage
+    // left it exists off that lineage only. Under synchronous replication the
+    // standby's flush is what lets a primary acknowledge a commit, so acknowledged
+    // writes may sit in it. This holds however stale the receiver is: the WAL
+    // already arrived. Every receiver off the highest timeline is placed, whether
+    // or not a candidate primary is on its timeline.
+    let higher_timeline_node = timeline_info.highest_timeline_node;
+    for (replica, r_health, wr) in &receivers {
+        if wr.received_tli == timeline_info.highest_timeline {
+            continue;
+        }
+        let position_unknown = |fork_lsn| SplitBrainFinding::ReplicaForkPositionUnknown {
+            replica: replica.node_name.clone(),
+            received_tli: wr.received_tli,
+            higher_timeline_primary: higher_timeline_node.node_name.clone(),
+            fork_lsn,
+        };
+        // No recorded fork means the replica's timeline is no known ancestor of
+        // the higher one, so nothing supports discarding what the replica holds.
+        let Some(fork_lsn) = higher_timeline_node
+            .role
+            .as_primary()
+            .and_then(|h| h.fork_lsn_for(wr.received_tli))
+        else {
+            findings.push(position_unknown(None));
+            continue;
+        };
+        // `flushed_lsn` restarts from the requested start point when a walreceiver
+        // starts on a timeline, so on its own it is a lower bound. Replay is fed by
+        // that receiver, so the replay position lies on the same timeline or an
+        // ancestor of it and survives a receiver restart. The receive position
+        // reads the receiver's own counter and is included for completeness.
+        let furthest = [
+            Some(&wr.flushed_lsn),
+            r_health.last_wal_replay_lsn.as_ref(),
+            r_health.last_wal_receive_lsn.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|lsn| parse_lsn(lsn).map(|position| (position, lsn)))
+        .max_by_key(|(position, _)| *position);
+        let (Some((position, lsn)), Some(fork)) = (furthest, parse_lsn(&fork_lsn)) else {
+            findings.push(position_unknown(Some(fork_lsn)));
+            continue;
+        };
+        if position > fork {
+            findings.push(SplitBrainFinding::DivergentReplicaWal {
+                replica_node: replica.node_name.clone(),
+                replica_received_tli: wr.received_tli,
+                replica_flushed_lsn: lsn.clone(),
+                fork_tli: wr.received_tli,
+                fork_lsn,
+            });
+        }
+    }
+
+    // No primary to take the threshold from, so the most generous one decides
+    // whether the receiver is live.
+    let widest_threshold_ms = candidates
+        .iter()
+        .map(|(_, h)| freshness_threshold_ms(h))
+        .max()
+        .unwrap_or(0);
+    for (replica, r_health, wr) in &receivers {
+        let names_candidate = candidates
+            .iter()
+            .any(|(p, _)| wr.sender_host == p.ip_address.to_string() && wr.sender_port == 5432);
+        if !names_candidate && receiver_is_live(wr, r_health, widest_threshold_ms) {
+            findings.push(SplitBrainFinding::ReplicaStreamingFromUnknownSender {
+                replica: replica.node_name.clone(),
+                sender_host: wr.sender_host.clone(),
+                sender_port: wr.sender_port,
+                received_tli: wr.received_tli,
+            });
+        }
+    }
+
+    // Every such row is unconfirmed here: a confirmed one would have made its
+    // replica a gated follower. The row can outlive its connection until
+    // `wal_sender_timeout` fires, so it never counts as a follower; while it is
+    // fresh, the primary may still have been acknowledging commits moments ago.
+    //
+    // A row naming a candidate primary is skipped. A promoted standby leaves such
+    // a row on its old primary until the walsender notices; everything it flushed
+    // for that primary is in its own WAL, so the row says nothing about writes the
+    // other candidate lacks.
+    let candidate_application_names: Vec<String> = candidates
+        .iter()
+        .map(|(p, _)| fleet_application_name(&p.node_name))
+        .collect();
+    for (primary, p_health) in &candidates {
+        let threshold_ms = freshness_threshold_ms(p_health);
+        for conn in &p_health.replication {
+            if candidate_application_names.contains(&conn.application_name) {
+                continue;
+            }
+            if sender_row_may_be_live(conn, p_health, threshold_ms) {
+                findings.push(SplitBrainFinding::PrimaryReportsUnconfirmedReplica {
+                    primary: primary.node_name.clone(),
+                    application_name: conn.application_name.clone(),
+                    client_addr: conn.client_addr.clone(),
+                    state: conn.state.clone(),
+                });
+            }
+        }
+    }
+
+    findings
 }
 
 /// Resolve split-brain when primaries have equal timelines.
@@ -758,6 +1013,57 @@ fn mismatched_sysid_nodes(
         .collect()
 }
 
+/// ADR-002 §1: half the primary's `wal_sender_timeout` plus 30 s.
+fn freshness_threshold_ms(primary: &PrimaryHealthCheckResult) -> i64 {
+    (parse_wal_sender_timeout(&primary.configuration) / 2) + 30_000
+}
+
+/// Replica-side liveness: the walreceiver is streaming and heard from its sender
+/// within the threshold, by the replica's own clock.
+fn receiver_is_live(
+    wal_receiver: &WalReceiverInfo,
+    replica: &ReplicaHealthCheckResult,
+    threshold_ms: i64,
+) -> bool {
+    matches!(wal_receiver.status.as_str(), "streaming" | "catchup")
+        && wal_receiver
+            .last_msg_receipt_time
+            .is_some_and(|t| (replica.current_time - t).num_milliseconds() <= threshold_ms)
+}
+
+/// Primary-side liveness: the walsender is streaming (`backup` is a
+/// `pg_basebackup` client) and its standby replied within the threshold, by the
+/// primary's own clock.
+fn sender_row_is_live(
+    row: &ReplicationConnection,
+    primary: &PrimaryHealthCheckResult,
+    threshold_ms: i64,
+) -> bool {
+    matches!(
+        row.state,
+        ReplicationState::Streaming | ReplicationState::Catchup
+    ) && row
+        .reply_time
+        .is_some_and(|t| (primary.current_time - t).num_milliseconds() <= threshold_ms)
+}
+
+/// The guard's wider reading of a primary-side row. The gate asks whether a row
+/// can be trusted as a follower; the guard asks whether it can be ruled out. A
+/// state this build does not recognise or a missing `reply_time` rules nothing
+/// out, and only a `reply_time` older than the threshold does.
+fn sender_row_may_be_live(
+    row: &ReplicationConnection,
+    primary: &PrimaryHealthCheckResult,
+    threshold_ms: i64,
+) -> bool {
+    matches!(
+        row.state,
+        ReplicationState::Streaming | ReplicationState::Catchup | ReplicationState::Unknown
+    ) && row
+        .reply_time
+        .is_none_or(|t| (primary.current_time - t).num_milliseconds() <= threshold_ms)
+}
+
 /// Parses `wal_sender_timeout` from `pg_settings.setting`.
 fn parse_wal_sender_timeout(cfg: &HashMap<String, String>) -> i64 {
     cfg.get("wal_sender_timeout")
@@ -767,7 +1073,7 @@ fn parse_wal_sender_timeout(cfg: &HashMap<String, String>) -> i64 {
 
 /// `application_name` is the node's first FQDN label with hyphens replaced by
 /// underscores, while `node_name` is the FQDN. Normalize before comparing.
-fn fleet_application_name(node_name: &str) -> String {
+pub(crate) fn fleet_application_name(node_name: &str) -> String {
     node_name
         .split('.')
         .next()
@@ -911,6 +1217,21 @@ mod tests {
             .build()
     }
 
+    /// db002 on TL 12, forked from TL 11 past the position the replica builder
+    /// reports, so a TL 11 receiver is placed before the fork.
+    fn db002_forked_past_replica_position() -> AnalyzedNode {
+        primary_with_health(
+            2,
+            "db002",
+            IP_DB2,
+            PrimaryHealthBuilder::new()
+                .with_timeline(12)
+                .with_synchronous_standby_names(&fleet_ssn("db002"))
+                .with_timeline_history("11\t48F/70000000\tno recovery target specified\n")
+                .build(),
+        )
+    }
+
     fn replica_following(id: u32, name: &str, sender_ip: Ipv4Addr, timeline: i32) -> AnalyzedNode {
         NodeBuilder::new(name)
             .with_id(id)
@@ -991,6 +1312,38 @@ mod tests {
         SplitBrainFinding::BidirectionalFlushingConfirmed(ReplicationLink::new("db001", "db003")),
         "db001",
         Confidence::BestEffort
+    )]
+    #[case::replica_streaming_from_unknown_sender(
+        SplitBrainFinding::ReplicaStreamingFromUnknownSender {
+            replica: "db003".to_owned(),
+            sender_host: "pg-app001.example.com".to_owned(),
+            sender_port: 5432,
+            received_tli: 11,
+        },
+        "db001",
+        Confidence::Conflicting
+    )]
+    // On its own a primary-side row is a contradiction; the resolver refuses when it
+    // names a lower-timeline primary.
+    #[case::primary_reports_unconfirmed_replica(
+        SplitBrainFinding::PrimaryReportsUnconfirmedReplica {
+            primary: "db001".to_owned(),
+            application_name: "db003".to_owned(),
+            client_addr: None,
+            state: ReplicationState::Streaming,
+        },
+        "db001",
+        Confidence::Conflicting
+    )]
+    #[case::replica_fork_position_unknown(
+        SplitBrainFinding::ReplicaForkPositionUnknown {
+            replica: "db003".to_owned(),
+            received_tli: 11,
+            higher_timeline_primary: "db002".to_owned(),
+            fork_lsn: None,
+        },
+        "db001",
+        Confidence::Refuse
     )]
     #[case::primary_health_unavailable(
         SplitBrainFinding::PrimaryHealthUnavailable { node: "db002".to_owned(), cause: None },
@@ -1511,8 +1864,8 @@ mod tests {
     fn gate_rejects_stale_last_msg_receipt() {
         // Replica's wal_receiver row is stale (last_msg_receipt_time aged out
         // past freshness threshold). Gate must reject it as a follower of db001.
-        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
-        let db2 = primary(2, "db002", IP_DB2, 12);
+        let db1 = primary(1, "db001", IP_DB1, 11);
+        let db2 = db002_forked_past_replica_position();
         let stale = DateTime::<Utc>::UNIX_EPOCH - chrono::Duration::seconds(600);
         let db3 = NodeBuilder::new("db003")
             .with_id(3)
@@ -1542,8 +1895,8 @@ mod tests {
     #[test]
     fn gate_rejects_status_not_streaming() {
         // wal_receiver.status="stopped" — not actively streaming.
-        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
-        let db2 = primary(2, "db002", IP_DB2, 12);
+        let db1 = primary(1, "db001", IP_DB1, 11);
+        let db2 = db002_forked_past_replica_position();
         let db3 = NodeBuilder::new("db003")
             .with_id(3)
             .with_replica(
@@ -1567,9 +1920,11 @@ mod tests {
 
     #[test]
     fn gate_rejects_wrong_sender_port() {
-        // wal_receiver.sender_port != 5432 — defends against weird configs.
-        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
-        let db2 = primary(2, "db002", IP_DB2, 12);
+        // wal_receiver.sender_port != 5432 — defends against weird configs. The
+        // replica is not a follower of db001, yet it is live-streaming from
+        // something on that host, so the timeline pick is refused.
+        let db1 = primary(1, "db001", IP_DB1, 11);
+        let db2 = db002_forked_past_replica_position();
         let db3 = NodeBuilder::new("db003")
             .with_id(3)
             .with_replica(
@@ -1583,19 +1938,100 @@ mod tests {
 
         let info = resolve_split_brain(&[&db1, &db2], &[&db3]);
 
-        assert_eq!(info.true_primary, "db002");
+        assert_eq!(info.resolution, SplitBrainResolution::Indeterminate);
+        assert_eq!(info.confidence, Confidence::Refuse);
         assert!(info.findings.iter().any(|f| matches!(
             f,
             SplitBrainFinding::ReplicaWalReceiverStale { replica, claimed_sender }
                 if replica == "db003" && claimed_sender == "db001"
         )));
+        assert_eq!(
+            info.findings.last(),
+            Some(&SplitBrainFinding::ReplicaStreamingFromUnknownSender {
+                replica: "db003".to_owned(),
+                sender_host: IP_DB1.to_string(),
+                sender_port: 5433,
+                received_tli: 11,
+            })
+        );
+        assert_eq!(info.findings.len(), 4, "{:#?}", info.findings);
+    }
+
+    #[test]
+    fn fresh_primary_row_cannot_rescue_a_stale_receiver() {
+        // db001 still lists db003 as streaming while db003's own wal_receiver is
+        // stale. The row must not make db003 a follower of db001 (ADR-002, gate
+        // precedence), and it must not be ignored in favour of the timeline either.
+        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
+        let db2 = db002_forked_past_replica_position();
+        let stale = DateTime::<Utc>::UNIX_EPOCH - chrono::Duration::seconds(600);
+        let db3 = NodeBuilder::new("db003")
+            .with_id(3)
+            .with_replica(
+                ReplicaHealthBuilder::new()
+                    .with_timeline(11)
+                    .with_sender_host(&IP_DB1.to_string())
+                    .with_last_msg_receipt_time(Some(stale))
+                    .build(),
+            )
+            .build();
+
+        let info = resolve_split_brain(&[&db1, &db2], &[&db3]);
+
+        assert_eq!(
+            info,
+            SplitBrainInfo {
+                true_primary: "db001".to_owned(),
+                stale_primaries: vec!["db002".to_owned()],
+                resolution: SplitBrainResolution::Indeterminate,
+                confidence: Confidence::Refuse,
+                findings: vec![
+                    SplitBrainFinding::ReplicaWalReceiverStale {
+                        replica: "db003".to_owned(),
+                        claimed_sender: "db001".to_owned(),
+                    },
+                    SplitBrainFinding::PrimaryQuorumUnsatisfied {
+                        primary: "db001".to_owned(),
+                        required: 1,
+                        observed: 0,
+                    },
+                    SplitBrainFinding::PrimaryQuorumUnsatisfied {
+                        primary: "db002".to_owned(),
+                        required: 1,
+                        observed: 0,
+                    },
+                    SplitBrainFinding::PrimaryReportsUnconfirmedReplica {
+                        primary: "db001".to_owned(),
+                        application_name: "db003".to_owned(),
+                        client_addr: db1.role.as_primary().unwrap().replication[0]
+                            .client_addr
+                            .clone(),
+                        state: ReplicationState::Streaming,
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn refused_timeline_pick_is_stable_across_input_order() {
+        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
+        let db2 = primary(2, "db002", IP_DB2, 12);
+
+        let forward = resolve_split_brain(&[&db1, &db2], &[]);
+        let reversed = resolve_split_brain(&[&db2, &db1], &[]);
+
+        assert_eq!(forward.true_primary, "db001");
+        assert_eq!(forward.stale_primaries, vec!["db002".to_owned()]);
+        assert_eq!(reversed.true_primary, "db001");
+        assert_eq!(reversed.stale_primaries, vec!["db002".to_owned()]);
     }
 
     #[test]
     fn gate_silent_when_wal_receiver_missing() {
         // Replica has no wal_receiver at all — gate skips silently. No
         // ReplicaWalReceiverStale should be emitted (no sender_host to compare).
-        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
+        let db1 = primary(1, "db001", IP_DB1, 11);
         let db2 = primary(2, "db002", IP_DB2, 12);
         let db3 = NodeBuilder::new("db003")
             .with_id(3)
@@ -1621,8 +2057,8 @@ mod tests {
     #[test]
     fn gate_rejects_none_last_msg_receipt_time() {
         // last_msg_receipt_time is None — can't prove freshness, must reject.
-        let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &["db003"]);
-        let db2 = primary(2, "db002", IP_DB2, 12);
+        let db1 = primary(1, "db001", IP_DB1, 11);
+        let db2 = db002_forked_past_replica_position();
         let db3 = NodeBuilder::new("db003")
             .with_id(3)
             .with_replica(
@@ -1694,13 +2130,16 @@ mod tests {
     fn gate_rejects_empty_application_name() {
         // Primary's pg_stat_replication has a row with empty application_name.
         // Replica-side gate passes, but no row matches "db003" -> PrimaryDoesNotSeeReplica.
+        // db003 is freshly streaming from db001 by its own account, so db001 may be
+        // the one receiving commits: no follower is counted and no winner is picked.
         let db1 = primary_with_followers(1, "db001", IP_DB1, 11, &[""]);
         let db2 = primary(2, "db002", IP_DB2, 12);
         let db3 = replica_following(3, "db003", IP_DB1, 11);
 
         let info = resolve_split_brain(&[&db1, &db2], &[&db3]);
 
-        assert_eq!(info.true_primary, "db002");
+        assert_eq!(info.resolution, SplitBrainResolution::Indeterminate);
+        assert_eq!(info.confidence, Confidence::Refuse);
         assert!(info.findings.iter().any(|f| matches!(
             f,
             SplitBrainFinding::PrimaryDoesNotSeeReplica(link)
@@ -1728,7 +2167,8 @@ mod tests {
 
         let info = resolve_split_brain(&[&db1, &db2], &[&db3]);
 
-        assert_eq!(info.true_primary, "db002");
+        assert_eq!(info.resolution, SplitBrainResolution::Indeterminate);
+        assert_eq!(info.confidence, Confidence::Refuse);
         assert!(info.findings.iter().any(|f| matches!(
             f,
             SplitBrainFinding::PrimaryDoesNotSeeReplica(link)
