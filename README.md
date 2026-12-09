@@ -254,6 +254,24 @@ When the table would be empty, one line says why:
 - `All N scanned cluster(s) healthy; nothing to display.` Every scanned cluster is healthy and hidden (see `--show-healthy`).
 - `No clusters scanned.` The scan ran without any cluster to examine. The reason follows on stderr, for example `nothing scanned: no nodes matched --cluster 'prod-pg-app999'`.
 
+### CSV Output
+
+`--csv <PATH>` writes one row per displayed cluster, the same clusters the table shows:
+
+```
+scan_time,status,cluster,primary,replicas,lag_bytes,reason,details_json
+2026-01-02T03:04:05Z,HEALTHY,dev-pg-app001,db001@sto1,"db002,db003",0,-,{}
+```
+
+- `scan_time` is when the output stage of the scan that produced the row started, which is the start of that scan, in UTC as RFC 3339 with seconds precision. Every row of one scan carries the same value. The column was added in front of the existing ones, so a consumer that reads columns by position has to shift by one; reading by header name is unaffected.
+- Fields are encoded per RFC 4180: a field containing a comma, a double quote or a line break is quoted, and a double quote inside it is doubled. Two replicas (`db002,db003`), most `reason` texts and `details_json` are quoted for that reason, so read the file with a CSV parser instead of splitting on commas. Lines end with a line feed.
+- `primary` and `replicas` hold the table's cell text without the timeline superscripts. `lag_bytes` is a plain byte count, empty when there is no measurement.
+- The file is created, or truncated if it exists, once at startup and the header is written before the first scan. Running db-scan again with the same path starts a new file.
+- Rows within a scan follow the table's order. They are written when the scan completes, each row in a single write with nothing held back in a buffer.
+- In watch mode every scan appends its rows below the single header, each scan with its own `scan_time`, so an interrupted watch keeps every completed scan on disk. A scan with nothing to display appends nothing.
+- A cluster that recovers during a watch stops appearing unless `--show-healthy` is set. A missing row therefore says nothing about recovery; only a `HEALTHY` row records it.
+- If the file cannot be created at startup, `csv write failed: <path>: <cause>; continuing without CSV output` is printed on stderr and the scan runs without CSV output. If a row cannot be written later, `csv write failed: <path>: <cause>` is printed on stderr once for that scan, and watch mode keeps going. A row that fails is dropped and never written later, and whatever part of it reached the file is removed before the next row. Neither changes the exit code.
+
 ### Exit Codes
 
 | Code | Meaning |
@@ -263,7 +281,7 @@ When the table would be empty, one line says why:
 | 2 | Configuration error |
 | 3 | The scan could not run or failed (node list unavailable, pipeline error) |
 
-A single scan that ends with code 1 says why on stderr: `N of M scanned cluster(s) not healthy` or `nothing scanned: ...`. Fatal errors are written to stderr as a single line, such as `scan failed: ...` or `config error: ...`, at every log level and with `--silence-tracing`. Portal entries that cannot be parsed are skipped and counted on stderr (`skipped N node(s) from the portal that could not be parsed`); when none can be parsed the scan fails with code 3. Invalid command-line syntax keeps the argument parser's own exit code. `self-update` exits 0 on success and 1 on failure. A failed capture upload never changes the exit code.
+A single scan that ends with code 1 says why on stderr: `N of M scanned cluster(s) not healthy` or `nothing scanned: ...`. Fatal errors are written to stderr as a single line, such as `scan failed: ...` or `config error: ...`, at every log level and with `--silence-tracing`. Portal entries that cannot be parsed are skipped and counted on stderr (`skipped N node(s) from the portal that could not be parsed`); when none can be parsed the scan fails with code 3. Invalid command-line syntax keeps the argument parser's own exit code. `self-update` exits 0 on success and 1 on failure. A failed capture upload or CSV write never changes the exit code.
 
 ### Watch Mode
 

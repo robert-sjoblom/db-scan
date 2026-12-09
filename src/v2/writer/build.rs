@@ -3222,7 +3222,7 @@ mod tests {
         primary_sigils: String,
         replicas_plain: String,
         replicas_sigils: String,
-        csv_row: String,
+        csv_fields: Vec<String>,
         details_json: String,
         log_event: BTreeMap<String, String>,
     }
@@ -3244,7 +3244,7 @@ mod tests {
             primary_sigils: view.primary_content(RenderMode::WithSigils),
             replicas_plain: view.replicas_content(RenderMode::Plain),
             replicas_sigils: view.replicas_content(RenderMode::WithSigils),
-            csv_row: crate::v2::writer::csv::format_row(&view),
+            csv_fields: crate::v2::writer::csv::fields(&view).to_vec(),
             details_json: view.reason.details_json.clone(),
             log_event: emitted_fields(&split_brain_event(info)),
         }
@@ -3289,8 +3289,19 @@ mod tests {
             .replace("<db003>", DB003)
     }
 
-    fn csv_quoted(details_json: &str) -> String {
-        details_json.replace('"', "\"\"")
+    /// The CSV columns after `scan_time` of a critical row without a lag.
+    fn csv_fields(primary: &str, replicas: &str, reason: &str, details_json: &str) -> Vec<String> {
+        [
+            "CRITICAL",
+            "dev-pg-app001",
+            primary,
+            replicas,
+            "",
+            reason,
+            details_json,
+        ]
+        .map(str::to_owned)
+        .to_vec()
     }
 
     fn assert_same_in_reversed_node_order(nodes: fn() -> Vec<AnalyzedNode>, expected: &Surfaces) {
@@ -3324,10 +3335,7 @@ mod tests {
                 primary_sigils: "? db001@sto1/db002@sto2".to_owned(),
                 replicas_plain: "-".to_owned(),
                 replicas_sigils: "-".to_owned(),
-                csv_row: format!(
-                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2,-,,{REASON},\"{}\"",
-                    csv_quoted(&details)
-                ),
+                csv_fields: csv_fields("? db001@sto1/db002@sto2", "-", REASON, &details),
                 log_event: log_event(&[
                     ("candidates", &format!("[{DB001:?}, {DB002:?}]")),
                     ("resolution", "Indeterminate"),
@@ -3358,10 +3366,7 @@ mod tests {
                 primary_sigils: "? db001@sto1\u{b9}\u{b9}/db002@sto2\u{b9}\u{b2}".to_owned(),
                 replicas_plain: "-".to_owned(),
                 replicas_sigils: "-".to_owned(),
-                csv_row: format!(
-                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2,-,,{REASON},\"{}\"",
-                    csv_quoted(&details)
-                ),
+                csv_fields: csv_fields("? db001@sto1/db002@sto2", "-", REASON, &details),
                 log_event: log_event(&[
                     ("candidates", &format!("[{DB001:?}, {DB002:?}]")),
                     ("resolution", "Indeterminate"),
@@ -3387,10 +3392,11 @@ mod tests {
                     .to_owned(),
                 replicas_plain: "-".to_owned(),
                 replicas_sigils: "-".to_owned(),
-                csv_row: format!(
-                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2/db003@sto3,-,,\
-                     {REFUSE_THREE_PRIMARIES},\"{}\"",
-                    csv_quoted(&details)
+                csv_fields: csv_fields(
+                    "? db001@sto1/db002@sto2/db003@sto3",
+                    "-",
+                    REFUSE_THREE_PRIMARIES,
+                    &details,
                 ),
                 log_event: log_event(&[
                     ("candidates", &format!("[{DB001:?}, {DB002:?}, {DB003:?}]")),
@@ -3417,9 +3423,11 @@ mod tests {
                 primary_sigils: "? db001@sto1\u{b9}\u{b9}/db002@sto2\u{b9}\u{b2}".to_owned(),
                 replicas_plain: "db003@sto3->?".to_owned(),
                 replicas_sigils: "db003@sto3->?".to_owned(),
-                csv_row: format!(
-                    "CRITICAL,dev-pg-app001,? db001@sto1/db002@sto2,db003@sto3->?,,{REASON},\"{}\"",
-                    csv_quoted(&details)
+                csv_fields: csv_fields(
+                    "? db001@sto1/db002@sto2",
+                    "db003@sto3->?",
+                    REASON,
+                    &details,
                 ),
                 log_event: log_event(&[
                     ("candidates", &format!("[{DB001:?}, {DB002:?}]")),
@@ -3498,10 +3506,11 @@ mod tests {
                 primary_sigils: "db002@sto2\u{b9}\u{b2} vs db001@sto1\u{b9}\u{b9}".to_owned(),
                 replicas_plain: "db003@sto3->db002@sto2".to_owned(),
                 replicas_sigils: "db003@sto3->db002@sto2".to_owned(),
-                csv_row: format!(
-                    "CRITICAL,dev-pg-app001,db002@sto2 vs db001@sto1,db003@sto3->db002@sto2,,\
-                     {REASON},\"{}\"",
-                    csv_quoted(&details)
+                csv_fields: csv_fields(
+                    "db002@sto2 vs db001@sto1",
+                    "db003@sto3->db002@sto2",
+                    REASON,
+                    &details,
                 ),
                 log_event: log_event(&[
                     ("true_primary", DB002),

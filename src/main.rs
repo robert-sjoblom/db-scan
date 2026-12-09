@@ -21,7 +21,7 @@ use crate::{
         db,
         node::Node,
         scan::scan_nodes,
-        writer::{ClusterOutcome, ScanResult, Status, WriterOptions, write_results},
+        writer::{ClusterOutcome, CsvFile, ScanResult, Status, WriterOptions, write_results},
     },
     watch::WatchDecision,
 };
@@ -87,7 +87,7 @@ async fn run(args: config::DbScanConfig) -> Exit {
     let writer_options = Arc::new(WriterOptions {
         show_healthy: args.show_healthy,
         show_failover: args.show_failover,
-        csv_path: args.csv.clone(),
+        csv: args.csv.as_deref().and_then(open_csv),
         no_color: args.no_color,
     });
     let watch_interval = args.watch.map(Duration::from_secs);
@@ -113,7 +113,7 @@ async fn run_single_scan(writer_options: Arc<WriterOptions>) -> Exit {
     let (timings_tx, timings_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let timings_handle = tokio::spawn(timings::reporter(timings_rx));
 
-    let result = run_scan(&timings_tx, writer_options, None).await;
+    let result = run_scan(&timings_tx, Arc::clone(&writer_options), None).await;
 
     let _ = timings_tx.send(Event::Complete);
     drop(timings_tx);
@@ -129,9 +129,13 @@ async fn run_single_scan(writer_options: Arc<WriterOptions>) -> Exit {
         print!("{s}");
     }
 
+    if let Ok(scan_result) = &result {
+        print!("{}", scan_result.output);
+    }
+    report_csv_failure(&writer_options);
+
     match result {
         Ok(scan_result) => {
-            print!("{}", scan_result.output);
             let exit = Exit::from_outcomes(&scan_result.outcomes);
             match exit {
                 Exit::NothingScanned => {
@@ -146,6 +150,24 @@ async fn run_single_scan(writer_options: Arc<WriterOptions>) -> Exit {
             eprintln!("{}", scan_failed_message(&e));
             Exit::ScanFailed
         }
+    }
+}
+
+/// Creates the CSV file for this run. A path that cannot be written is
+/// reported and the run goes on without CSV output.
+fn open_csv(path: &str) -> Option<CsvFile> {
+    match CsvFile::create(path) {
+        Ok(csv) => Some(csv),
+        Err(failure) => {
+            eprintln!("{failure}; continuing without CSV output");
+            None
+        }
+    }
+}
+
+fn report_csv_failure(writer_options: &WriterOptions) {
+    if let Some(failure) = writer_options.csv.as_ref().and_then(CsvFile::take_failure) {
+        eprintln!("{failure}");
     }
 }
 
@@ -172,6 +194,7 @@ async fn run_watch_mode(writer_options: Arc<WriterOptions>, interval: Duration) 
                 }
                 Err(e) => Err(e),
             };
+        report_csv_failure(&writer_options);
 
         match watch::decide(watched.as_ref(), outcomes) {
             WatchDecision::AllClear => {
