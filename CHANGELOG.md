@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.0.0](https://github.com/robert-sjoblom/db-scan/compare/v0.7.1...v1.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **csv:** the CSV has a new first column, scan_time.
+
+### Bug Fixes
+
+* **analyze:** account for nodes whose health check failed ([#84](https://github.com/robert-sjoblom/db-scan/issues/84)) ([6c5dc4e](https://github.com/robert-sjoblom/db-scan/commit/6c5dc4edc2cfca4a7085f3b24d6dd229fb898eac))
+* **cluster:** analyze clusters of any size ([#87](https://github.com/robert-sjoblom/db-scan/issues/87)) ([f4387ca](https://github.com/robert-sjoblom/db-scan/commit/f4387ca09235cd5c6efae4826ea0224cbd250155))
+* **csv:** encode every field and append across watch scans ([#94](https://github.com/robert-sjoblom/db-scan/issues/94)) ([aa9dd05](https://github.com/robert-sjoblom/db-scan/commit/aa9dd05989e0383fd0b93a5793f166db3c9ee82d))
+* report scan failures and cluster health through the exit code ([#90](https://github.com/robert-sjoblom/db-scan/issues/90)) ([baf69b6](https://github.com/robert-sjoblom/db-scan/commit/baf69b642e70404929b72fb866bd581a656035cc))
+* **scan:** bound each node examination with a deadline ([#88](https://github.com/robert-sjoblom/db-scan/issues/88)) ([af97f79](https://github.com/robert-sjoblom/db-scan/commit/af97f7934f0a512604d422d9a6278d5ade8d01c8))
+* **scan:** report exactly one record per node ([#86](https://github.com/robert-sjoblom/db-scan/issues/86)) ([2a3be9b](https://github.com/robert-sjoblom/db-scan/commit/2a3be9b675a18b6b954e06be6b556b80a641b756))
+* **split-brain:** refuse a timeline pick the evidence does not support ([#91](https://github.com/robert-sjoblom/db-scan/issues/91)) ([9ebdc06](https://github.com/robert-sjoblom/db-scan/commit/9ebdc0626825612d68d388cdaff783c021761c4d))
+* **split-brain:** refuse to pick among more than two primaries ([#92](https://github.com/robert-sjoblom/db-scan/issues/92)) ([845d1e0](https://github.com/robert-sjoblom/db-scan/commit/845d1e01e8cbe305adb542b7bc0cd129a91820d8))
+* **writer:** show no pick when split brain designates no primary ([#93](https://github.com/robert-sjoblom/db-scan/issues/93)) ([4fe75f0](https://github.com/robert-sjoblom/db-scan/commit/4fe75f0810ce6d75340892d7b01a32a8bd9434f5))
+* **writer:** use map_or_default for the csv lag column ([#82](https://github.com/robert-sjoblom/db-scan/issues/82)) ([65d30ca](https://github.com/robert-sjoblom/db-scan/commit/65d30caaadc3f88667b7588e3662aa4832098e3f))
+
 ## [0.7.1](https://github.com/robert-sjoblom/db-scan/compare/v0.7.0...v0.7.1) (2026-10-31)
 
 
