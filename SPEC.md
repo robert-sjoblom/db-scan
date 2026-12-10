@@ -595,8 +595,8 @@ Consistent labeling:
 
 ### 11.2 CSV Output
 
-- **Content**: Full details including all health metrics, configuration values, split-brain resolution methods
-- **Stateless**: Each run produces independent snapshot; no historical accumulation
+- **Content**: Full details including all health metrics, configuration values, split-brain resolution methods; every row starts with a `scan_time` column
+- **Stateless**: Each run starts a new file; no accumulation across runs. Within one watch run every scan appends its rows to that file
 
 ### 11.3 Filtering
 
